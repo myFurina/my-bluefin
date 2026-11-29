@@ -71,14 +71,10 @@ if [ -f "${IMAGE_OPENCODE}" ]; then
     fi
 fi
 
-# 4. 确保 ~/.bashrc 中包含 Homebrew 清华源环境变量（含 Git 镜像）及首次就绪检测
+# 4. 确保 ~/.bashrc 中包含 Homebrew PATH 与首次就绪检测（镜像源已由 /etc/homebrew/brew.env 全局原生托管）
 if ! grep -q "linuxbrew" "$HOME/.bashrc" 2>/dev/null; then
     cat << 'BREWENV' >> "$HOME/.bashrc"
 eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv 2>/dev/null)"
-export HOMEBREW_API_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api"
-export HOMEBREW_BOTTLE_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles"
-export HOMEBREW_BREW_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/brew.git"
-export HOMEBREW_CORE_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/homebrew-core.git"
 export HOMEBREW_NO_AUTO_UPDATE=1
 
 # 首次登录未安装完成时的轻量终端进度指引（仅在就绪前提示一次）
@@ -86,11 +82,6 @@ if [ ! -f "$HOME/.local/state/brew-provisioned.list" ] && [ ! -f "$HOME/.config/
     echo "💡 提示: 后台正在自动安装 Homebrew 开发工具链 (可查看日志: tail -f ~/.local/state/brew-setup.log)"
 fi
 BREWENV
-elif ! grep -q "HOMEBREW_BREW_GIT_REMOTE" "$HOME/.bashrc" 2>/dev/null; then
-    cat << 'BREW_GIT_ENV' >> "$HOME/.bashrc"
-export HOMEBREW_BREW_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/brew.git"
-export HOMEBREW_CORE_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/homebrew-core.git"
-BREW_GIT_ENV
 fi
 
 # 5. 自动校准 Homebrew 自身 Git 仓库至清华镜像（一次性操作，成功后立 flag 永久跳过）
@@ -187,10 +178,6 @@ run_brew_worker() {
     done
 
     eval "$("${BREW_BIN}" shellenv)"
-    export HOMEBREW_API_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api"
-    export HOMEBREW_BOTTLE_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles"
-    export HOMEBREW_BREW_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/brew.git"
-    export HOMEBREW_CORE_GIT_REMOTE="https://mirrors.tuna.tsinghua.edu.cn/git/homebrew/homebrew-core.git"
     export HOMEBREW_NO_AUTO_UPDATE=1
 
     # 若此前尚未完成校准（如首登未解压完毕），在此完成兜底并立 flag 永久跳过
