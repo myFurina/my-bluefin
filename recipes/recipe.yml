@@ -148,6 +148,7 @@ modules:
         - fcitx5.service
         - tailscale-systray.service
         - ublue-user-setup.service
+        - brew-preinstall.service
       disabled:
         - warp-desktop-svc.service
       masked:
