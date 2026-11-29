@@ -37,7 +37,7 @@ chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/grub2/user.cfg 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/just/60-custom.just /usr/share/applications/*.desktop 2>/dev/null || true
-chmod 644 /etc/profile.d/*.sh /usr/lib/environment.d/*.conf /etc/ssh/ssh_config.d/*.conf /usr/lib/tmpfiles.d/*.conf 2>/dev/null || true
+chmod 644 /etc/homebrew/brew.env /etc/profile.d/*.sh /usr/lib/environment.d/*.conf /etc/ssh/ssh_config.d/*.conf /usr/lib/tmpfiles.d/*.conf 2>/dev/null || true
 # 尝试同步社区最新 Android udev 规则（网络畅通即更新到最新，网络受限则保留仓库中内置的静态兜底版本）
 curl -fsSL https://raw.githubusercontent.com/M0Rf30/android-udev-rules/main/51-android.rules \
     -o /usr/lib/udev/rules.d/51-android.rules 2>/dev/null || true
@@ -57,13 +57,8 @@ if [ -f /usr/lib/systemd/user/app-dev.lizardbyte.app.Sunshine.service ] && [ ! -
     ln -sf app-dev.lizardbyte.app.Sunshine.service /usr/lib/systemd/user/sunshine.service
 fi
 
-# 规范化执行 systemd preset 声明式服务启用（避免在 /usr/lib 下遗留无法通过 systemctl disable 禁用的只读软链接）
-systemctl preset-all 2>/dev/null || true
-systemctl --global preset-all 2>/dev/null || true
-
-# 彻底屏蔽 GNOME 默认 IBus 会话拉起，确保单 Fcitx5 雾凇常驻零冲突
+# 彻底屏蔽 GNOME 默认 IBus 会话拉起，确保单 Fcitx5 雾凇常驻零冲突（全局屏蔽由 recipe.yml 原生 systemd 模块托管）
 rm -f /usr/lib/systemd/user/gnome-session.target.wants/org.freedesktop.IBus.session.GNOME.service
-ln -sf /dev/null /usr/lib/systemd/user/org.freedesktop.IBus.session.GNOME.service
 rm -f /etc/xdg/Xwayland-session.d/10-ibus-x11
 
 glib-compile-schemas --strict /usr/share/glib-2.0/schemas/

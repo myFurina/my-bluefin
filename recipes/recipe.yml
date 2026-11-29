@@ -124,7 +124,36 @@ modules:
     scripts:
       - finalize-system.sh
 
-  # 6. 系统级 Flatpak 软件套件（Fastly 官方源保证元数据完整 + 中科大 contenturl 镜像加速大包）
+  # 6. 原生声明式 Systemd 服务管理（精确启用/禁用/屏蔽目标单元，避免全量 preset-all 误激活上游冗余定时器）
+  - type: systemd
+    system:
+      enabled:
+        - flatpak-ustc-mirror.service
+        - flatpak-ustc-mirror.timer
+        - grub-user-cfg.service
+        - libvirtd.service
+        - virtqemud.socket
+        - virtnetworkd.socket
+        - virtlogd.socket
+        - virtnodedevd.socket
+        - virtstoraged.socket
+        - tailscaled.service
+        - tailscale-operator-setup.service
+      disabled:
+        - warp-svc.service
+        - brew-update.timer
+        - brew-upgrade.timer
+    user:
+      enabled:
+        - fcitx5.service
+        - tailscale-systray.service
+        - ublue-user-setup.service
+      disabled:
+        - warp-desktop-svc.service
+      masked:
+        - org.freedesktop.IBus.session.GNOME.service
+
+  # 7. 系统级 Flatpak 软件套件（Fastly 官方源保证元数据完整 + 中科大 contenturl 镜像加速大包）
   - type: default-flatpaks
     configurations:
       - scope: system
@@ -185,5 +214,5 @@ modules:
           - org.gtk.Gtk3theme.adw-gtk3              # GTK3 Adwaita 现代主题兼容支持
           - org.gtk.Gtk3theme.adw-gtk3-dark         # GTK3 Adwaita 深色主题兼容支持
 
-  # 7. 容器镜像加密数字签名（必选）
+  # 8. 容器镜像加密数字签名（必选）
   - type: signing
