@@ -24,6 +24,7 @@ modules:
       packages:
         - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome（供 Antigravity 浏览器技能直接调用）
         - code                         # 原生 VS Code
+        - openssl3-libs                # Fedora 45+ VS Code 扩展签名校验 (vsce-sign) 运行时依赖（对齐上游 bluefin-dx）
         - cloudflare-warp              # Cloudflare WARP 客户端（统一在单次事务中安装）
         - wezterm                      # WezTerm Nightly
         - sunshine                     # 原生 Sunshine 游戏串流服务端 (支持 KMS 硬件零拷贝)
@@ -56,10 +57,6 @@ modules:
         - freetype-devel                        # 字体渲染编译头文件
         # --- Android APK 本地构建底座 (Fedora 默认 LTS OpenJDK) ---
         - java-devel                            # Fedora 虚拟包名（自动解析为当前默认 LTS OpenJDK 开发套件）
-    remove:
-      packages:
-        - firefox                      # 移除原生火狐（改用自带全套解码器的 Flatpak 沙盒版）
-        - firefox-langpacks
 
   # 2. 注入系统级静态配置文件（从 files/system/ 直接映射至镜像根目录 /）
   # 包含：WezTerm 配置、Brewfile、单雾凇常驻 Profile、Systemd 服务与预设、Polkit 规则、Flatpak 覆盖及首登钩子
@@ -124,21 +121,18 @@ modules:
     scripts:
       - finalize-system.sh
 
-  # 6. 原生声明式 Systemd 服务管理（精确启用/禁用/屏蔽目标单元，避免全量 preset-all 误激活上游冗余定时器）
+  # 6. 原生声明式 Systemd 服务管理（仅管理本仓库增量单元；上游已默认启用的 tailscaled/ublue-user-setup/brew-preinstall 不重复声明）
   - type: systemd
     system:
       enabled:
         - flatpak-ustc-mirror.service
         - flatpak-ustc-mirror.timer
         - grub-user-cfg.service
-        - libvirtd.service
         - virtqemud.socket
         - virtnetworkd.socket
         - virtlogd.socket
         - virtnodedevd.socket
         - virtstoraged.socket
-        - tailscaled.service
-        - tailscale-operator-setup.service
       disabled:
         - warp-svc.service
         - brew-update.timer
@@ -147,8 +141,6 @@ modules:
       enabled:
         - fcitx5.service
         - tailscale-systray.service
-        - ublue-user-setup.service
-        - brew-preinstall.service
       disabled:
         - warp-desktop-svc.service
       masked:

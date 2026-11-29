@@ -2,7 +2,7 @@
 Description=Tailscale System Tray
 Documentation=https://tailscale.com/kb/1597/linux-systray
 Requires=dbus.service
-After=dbus.service graphical-session.target
+After=dbus.service graphical-session.target ublue-user-setup.service
 PartOf=graphical-session.target
 ConditionUser=!@system
 ConditionUser=!gdm-greeter

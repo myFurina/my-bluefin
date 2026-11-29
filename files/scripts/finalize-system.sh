@@ -37,14 +37,18 @@ chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/grub2/user.cfg 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/just/60-custom.just /usr/share/applications/*.desktop 2>/dev/null || true
-chmod 644 /etc/homebrew/brew.env /etc/profile.d/*.sh /usr/lib/environment.d/*.conf /etc/ssh/ssh_config.d/*.conf /usr/lib/tmpfiles.d/*.conf 2>/dev/null || true
-# 尝试同步社区最新 Android udev 规则（网络畅通即更新到最新，网络受限则保留仓库中内置的静态兜底版本）
-curl -fsSL https://raw.githubusercontent.com/M0Rf30/android-udev-rules/main/51-android.rules \
-    -o /usr/lib/udev/rules.d/51-android.rules 2>/dev/null || true
+chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/profile.d/91-android-sdk.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
+# 尝试同步社区最新 Android udev 规则（先落临时文件校验非空后再覆盖，网络受限则保留仓库内置静态兜底版本）
+if curl -fsSL --connect-timeout 10 --max-time 30 \
+    https://raw.githubusercontent.com/M0Rf30/android-udev-rules/main/51-android.rules \
+    -o /tmp/51-android.rules.tmp 2>/dev/null && [ -s /tmp/51-android.rules.tmp ]; then
+    mv -f /tmp/51-android.rules.tmp /usr/lib/udev/rules.d/51-android.rules
+else
+    rm -f /tmp/51-android.rules.tmp
+fi
 
 chmod 644 /usr/lib/udev/rules.d/*.rules /usr/share/sunshine/apps.json /usr/share/icons/hicolor/*/*/*.png /usr/share/fonts/NotoSansSC-Mega/*.ttf 2>/dev/null || true
 fc-cache -f /usr/share/fonts/NotoSansSC-Mega 2>/dev/null || true
-ln -sf /usr/bin/optimize-flathub /usr/bin/optimize-network
 ln -sf /usr/libexec/my-bluefin/sunshine-privacy-screen /usr/bin/sunshine-privacy-screen
 chmod 755 /usr/share/ublue-os/user-setup.hooks.d/*.sh 2>/dev/null || true
 
@@ -62,4 +66,3 @@ rm -f /usr/lib/systemd/user/gnome-session.target.wants/org.freedesktop.IBus.sess
 rm -f /etc/xdg/Xwayland-session.d/10-ibus-x11
 
 glib-compile-schemas --strict /usr/share/glib-2.0/schemas/
-flatpak remote-modify --system --disable fedora 2>/dev/null || true

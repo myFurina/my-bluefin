@@ -88,23 +88,24 @@ do_reset_flatpaks() {
 # 动作 4：重置终端与用户开发环境 (WezTerm / OpenCode / Brew)
 # ------------------------------------------------------------------------------
 do_reset_terminal_env() {
-    log_info "正在恢复 WezTerm 终端配置、OpenCode 与 Homebrew 环境..."
-    if [ -f /usr/share/ublue-os/my-brew/wezterm.lua ]; then
+    log_info "正在恢复 WezTerm 终端配置、Homebrew 与开发工具链状态..."
+    if [ -f /etc/skel/.config/wezterm/wezterm.lua ]; then
         mkdir -p "$HOME/.config/wezterm"
         rm -f "$HOME/.wezterm.lua"
-        cp -f /usr/share/ublue-os/my-brew/wezterm.lua "$HOME/.config/wezterm/wezterm.lua"
+        cp -f /etc/skel/.config/wezterm/wezterm.lua "$HOME/.config/wezterm/wezterm.lua"
         chmod 644 "$HOME/.config/wezterm/wezterm.lua"
     fi
-    rm -f "$HOME/.config/opencode-initialized" \
-        "$HOME/.local/state/opencode-image.sha256" \
-        "$HOME/.local/state/vscode-provisioned.list" \
+    if [ -f /etc/skel/.config/no-show-user-motd ]; then
+        mkdir -p "$HOME/.config"
+        cp -f /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
+    fi
+    rm -f "$HOME/.local/state/vscode-provisioned.list" \
         "$HOME/.local/state/brew-provisioned.list" \
         "$HOME/.local/share/ublue-os/brew-preinstall-state.json" \
         "$HOME/.local/share/ublue-os/brew-preinstall-pending.json" \
-        "$HOME/.local/state/.rustup-init-done" \
-        "$HOME/.local/state/.desktop-firstboot-done"
-    if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-my-brew.sh ]; then
-        /usr/share/ublue-os/user-setup.hooks.d/30-my-brew.sh 2>/dev/null || true
+        "$HOME/.local/state/.rustup-init-done"
+    if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh ]; then
+        /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh 2>/dev/null || true
     fi
     systemctl --user restart brew-preinstall.service 2>/dev/null || true
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh ]; then
@@ -192,8 +193,8 @@ mode_nuclear_reset() {
     if [ -x /usr/bin/fcitx5-prestart-setup ]; then
         /usr/bin/fcitx5-prestart-setup 2>/dev/null || true
     fi
-    if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-my-brew.sh ]; then
-        /usr/share/ublue-os/user-setup.hooks.d/30-my-brew.sh 2>/dev/null || true
+    if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh ]; then
+        /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh 2>/dev/null || true
     fi
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh ]; then
         /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh 2>/dev/null || true

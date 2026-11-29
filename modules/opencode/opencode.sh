@@ -7,7 +7,7 @@ echo "==========================================================================
 
 CONFIG_JSON="${1:-"{}"}"
 TARGET_DIR=$(echo "${CONFIG_JSON}" | jq -r 'try .target_dir // empty')
-TARGET_DIR="${TARGET_DIR:-/usr/share/ublue-os/my-brew}"
+TARGET_DIR="${TARGET_DIR:-/usr/bin}"
 
 echo "==> 正在从 anomalyco/homebrew-tap 解析最新版 OpenCode V2..."
 FORMULA_CONTENT=$(curl -sfSL --connect-timeout 15 --retry 3 https://raw.githubusercontent.com/anomalyco/homebrew-tap/HEAD/opencode-v2.rb || true)
