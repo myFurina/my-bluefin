@@ -36,11 +36,12 @@ DOWNLOAD_URL="https://storage.googleapis.com/antigravity-public/antigravity-hub/
 echo "==> 检测到最新版本 [${RELEASE_INFO}]，开始下载并安装至 ${INSTALL_DIR}: ${DOWNLOAD_URL}"
 
 mkdir -p "${INSTALL_DIR}"
-TMP_TAR="/tmp/Antigravity.tar.gz"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+TMP_TAR="${TMP_DIR}/Antigravity.tar.gz"
 
 curl -sfSL --connect-timeout 15 --retry 3 "${DOWNLOAD_URL}" -o "${TMP_TAR}"
 tar -xzf "${TMP_TAR}" -C "${INSTALL_DIR}" --strip-components=1
-rm -f "${TMP_TAR}"
 
 chmod 755 "${INSTALL_DIR}/antigravity"
 mkdir -p "$(dirname "${BIN_LINK}")"

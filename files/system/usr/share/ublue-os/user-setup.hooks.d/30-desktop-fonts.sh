@@ -8,8 +8,8 @@ set -euo pipefail
 
 [ "$(id -u)" -lt 1000 ] && exit 0
 [ "${XDG_SESSION_CLASS:-}" = "greeter" ] && exit 0
-case "$(id -u -n 2>/dev/null)" in
-    gdm|gdm-greeter|gnome-initial-setup) exit 0 ;;
+case "${USER:-$(id -u -n 2>/dev/null || true)}" in
+    gdm|gdm-*|gnome-initial-setup) exit 0 ;;
 esac
 case "${HOME:-}" in
     /run/gdm/home/*) exit 0 ;;

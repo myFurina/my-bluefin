@@ -37,7 +37,7 @@ chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/grub2/user.cfg 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/just/60-custom.just /usr/share/applications/*.desktop 2>/dev/null || true
-chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/profile.d/91-android-sdk.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
+chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/profile.d/91-android-sdk.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf /usr/lib/systemd/user/brew-preinstall.service.d/10-preseed-taps.conf 2>/dev/null || true
 # 尝试同步社区最新 Android udev 规则（先落临时文件校验非空后再覆盖，网络受限则保留仓库内置静态兜底版本）
 if curl -fsSL --connect-timeout 10 --max-time 30 \
     https://raw.githubusercontent.com/M0Rf30/android-udev-rules/main/51-android.rules \

@@ -37,7 +37,9 @@ fi
 
 echo "==> 开始下载 OpenCode V2: ${OPENCODE_URL}"
 mkdir -p "${TARGET_DIR}"
-TMP_TAR="/tmp/opencode.tar.gz"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+TMP_TAR="${TMP_DIR}/opencode.tar.gz"
 
 curl -sfSL --connect-timeout 15 --retry 3 "${OPENCODE_URL}" -o "${TMP_TAR}"
 if [ -n "${OPENCODE_SHA256}" ]; then
@@ -48,7 +50,6 @@ else
 fi
 tar -xzf "${TMP_TAR}" -C "${TARGET_DIR}" opencode
 chmod 755 "${TARGET_DIR}/opencode"
-rm -f "${TMP_TAR}"
 
 echo "==> OpenCode V2 已成功部署至 ${TARGET_DIR}/opencode！"
 echo "=============================================================================="

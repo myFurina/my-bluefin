@@ -52,11 +52,11 @@ if [ -z "${DOWNLOAD_URL}" ]; then
 fi
 
 echo "==> 下载地址: ${DOWNLOAD_URL}"
-TMP_ZIP="/tmp/android-cmdline-tools.zip"
-TMP_UNZIP="/tmp/android-cmdline-tools-unpack"
-
-rm -f "${TMP_ZIP}"
-rm -rf "${TMP_UNZIP}"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "${WORK_TMP}"' EXIT
+TMP_ZIP="${WORK_TMP}/android-cmdline-tools.zip"
+TMP_UNZIP="${WORK_TMP}/unpack"
+mkdir -p "${TMP_UNZIP}"
 
 curl -sfSL --connect-timeout 15 --retry 3 "${DOWNLOAD_URL}" -o "${TMP_ZIP}"
 
@@ -71,17 +71,12 @@ unzip -q "${TMP_ZIP}" -d "${TMP_UNZIP}"
 
 if [ ! -f "${TMP_UNZIP}/cmdline-tools/bin/sdkmanager" ]; then
     echo "==> 错误: 解压产物中未找到 cmdline-tools/bin/sdkmanager！"
-    rm -f "${TMP_ZIP}"
-    rm -rf "${TMP_UNZIP}"
     exit 1
 fi
 
 rm -rf "${TARGET_DIR}"
 mkdir -p "${TARGET_DIR}/cmdline-tools/latest"
 cp -a "${TMP_UNZIP}/cmdline-tools/." "${TARGET_DIR}/cmdline-tools/latest/"
-
-rm -f "${TMP_ZIP}"
-rm -rf "${TMP_UNZIP}"
 
 if [ -d /usr/lib/jvm/java-openjdk ]; then
     export JAVA_HOME="/usr/lib/jvm/java-openjdk"

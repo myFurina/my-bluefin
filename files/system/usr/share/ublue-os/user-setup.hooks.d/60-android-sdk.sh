@@ -8,11 +8,14 @@
 # ==============================================================================
 set -euo pipefail
 
-# 0. 仅对普通真实用户执行，跳过 gdm、gdm-greeter 等系统与登录器会话
+# 0. 仅对普通真实用户执行，跳过 gdm、gdm-* 等系统与登录器会话
 [ "$(id -u)" -lt 1000 ] && exit 0
 [ "${XDG_SESSION_CLASS:-}" = "greeter" ] && exit 0
-case "$(id -u -n 2>/dev/null)" in
-    gdm|gdm-greeter|gnome-initial-setup) exit 0 ;;
+case "${USER:-$(id -u -n 2>/dev/null || true)}" in
+    gdm|gdm-*|gnome-initial-setup) exit 0 ;;
+esac
+case "${HOME:-}" in
+    /run/gdm/home/*) exit 0 ;;
 esac
 
 TEMPLATE_DIR="/usr/share/ublue-os/android-sdk"

@@ -5,6 +5,15 @@
 # - 增量差分防复活：已推介过的扩展若被用户手动卸载，绝不重新强装
 # ==============================================================================
 
+[ "$(id -u)" -lt 1000 ] && exit 0
+[ "${XDG_SESSION_CLASS:-}" = "greeter" ] && exit 0
+case "${USER:-$(id -u -n 2>/dev/null || true)}" in
+    gdm|gdm-*|gnome-initial-setup) exit 0 ;;
+esac
+case "${HOME:-}" in
+    /run/gdm/home/*) exit 0 ;;
+esac
+
 EXT_LIST="/usr/share/ublue-os/vscode/extensions.list"
 PROVISIONED_FILE="$HOME/.local/state/vscode-provisioned.list"
 LOG_FILE="$HOME/.local/state/vscode-setup.log"

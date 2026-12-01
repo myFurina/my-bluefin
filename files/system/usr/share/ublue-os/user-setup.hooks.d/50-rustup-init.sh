@@ -6,10 +6,14 @@
 # - 保持工具链完全可写：后续 rustup update / nightly / cargo install 零只读限制
 # ==============================================================================
 
-# 0. 仅对普通真实用户执行，跳过 gdm、gdm-greeter 等系统与锁屏虚拟用户
+# 0. 仅对普通真实用户执行，跳过 gdm、gdm-* 等系统与锁屏虚拟用户
 [ "$(id -u)" -lt 1000 ] && exit 0
-case "$(id -u -n 2>/dev/null)" in
-    gdm|gdm-greeter|gnome-initial-setup) exit 0 ;;
+[ "${XDG_SESSION_CLASS:-}" = "greeter" ] && exit 0
+case "${USER:-$(id -u -n 2>/dev/null || true)}" in
+    gdm|gdm-*|gnome-initial-setup) exit 0 ;;
+esac
+case "${HOME:-}" in
+    /run/gdm/home/*) exit 0 ;;
 esac
 
 RUSTUP_INIT_BIN="/usr/bin/rustup-init"

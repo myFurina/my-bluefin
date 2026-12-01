@@ -7,28 +7,35 @@
 
 [ "$(id -u)" -lt 1000 ] && exit 0
 [ "${XDG_SESSION_CLASS:-}" = "greeter" ] && exit 0
-case "$(id -u -n 2>/dev/null)" in
-    gdm|gdm-greeter|gnome-initial-setup) exit 0 ;;
+case "${USER:-$(id -u -n 2>/dev/null || true)}" in
+    gdm|gdm-*|gnome-initial-setup) exit 0 ;;
 esac
 case "${HOME:-}" in
     /run/gdm/home/*) exit 0 ;;
 esac
 
+# shellcheck disable=SC1091
 source /usr/lib/ublue/setup-services/libsetup.sh
-
-version-script my-bluefin-defaults user 1 || exit 0
 
 set -euo pipefail
 
-# 1. WezTerm 配置：仅当用户既无 ~/.config/wezterm/wezterm.lua 也无 ~/.wezterm.lua 时从 /etc/skel 补齐
-if [ ! -e "$HOME/.config/wezterm/wezterm.lua" ] && [ ! -e "$HOME/.wezterm.lua" ] && [ -f /etc/skel/.config/wezterm/wezterm.lua ]; then
-    mkdir -p "$HOME/.config/wezterm"
-    cp -f /etc/skel/.config/wezterm/wezterm.lua "$HOME/.config/wezterm/wezterm.lua"
-    chmod 644 "$HOME/.config/wezterm/wezterm.lua"
-fi
+apply_defaults() {
+    # 1. WezTerm 配置：仅当用户既无 ~/.config/wezterm/wezterm.lua 也无 ~/.wezterm.lua 时从 /etc/skel 补齐
+    if [ ! -e "$HOME/.config/wezterm/wezterm.lua" ] && [ ! -e "$HOME/.wezterm.lua" ] && [ -f /etc/skel/.config/wezterm/wezterm.lua ]; then
+        install -D -m 0644 /etc/skel/.config/wezterm/wezterm.lua "$HOME/.config/wezterm/wezterm.lua"
+    fi
 
-# 2. 终端 MOTD 屏蔽标记：首登按 /etc/skel 补齐（因有 version-script 仅跑一次，后续 ujust toggle-user-motd 不会被重置）
-if [ ! -e "$HOME/.config/no-show-user-motd" ] && [ -f /etc/skel/.config/no-show-user-motd ]; then
-    mkdir -p "$HOME/.config"
-    cp -f /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
+    # 2. 终端 MOTD 屏蔽标记：首登按 /etc/skel 补齐（仅首次执行一次，后续 ujust toggle-user-motd 不会被重置）
+    if [ ! -e "$HOME/.config/no-show-user-motd" ] && [ -f /etc/skel/.config/no-show-user-motd ]; then
+        install -D -m 0644 /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
+    fi
+}
+
+if declare -F version-script-check >/dev/null 2>&1; then
+    version-script-check my-bluefin-defaults user 1 || exit 0
+    apply_defaults
+    version-script-commit my-bluefin-defaults user 1
+else
+    version-script my-bluefin-defaults user 1 || exit 0
+    apply_defaults
 fi
