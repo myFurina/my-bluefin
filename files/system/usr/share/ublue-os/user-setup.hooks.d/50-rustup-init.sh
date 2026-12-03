@@ -21,19 +21,7 @@ RUSTUP_INIT_BIN="/usr/bin/rustup-init"
 
 mkdir -p "$HOME/.local/state" "$HOME/.cargo"
 
-# 1. 若用户尚无 Cargo 镜像配置，默认初始化为中科大 (USTC) 稀疏索引源（不覆盖用户已有自定义）
-CARGO_CONFIG="$HOME/.cargo/config.toml"
-if [ ! -f "${CARGO_CONFIG}" ]; then
-    cat << 'EOF' > "${CARGO_CONFIG}"
-[source.crates-io]
-replace-with = 'ustc'
-
-[source.ustc]
-registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
-EOF
-fi
-
-# 2. 快速前置检测（耗时 < 1ms）：工具链已完整就绪则直接退出
+# 1. 快速前置检测（耗时 < 1ms）：工具链已完整就绪则直接退出
 DONE_FLAG="$HOME/.local/state/.rustup-init-done"
 if [ -f "${DONE_FLAG}" ] && \
    [ -x "$HOME/.cargo/bin/rustup" ] && \
@@ -42,7 +30,7 @@ if [ -f "${DONE_FLAG}" ] && \
     exit 0
 fi
 
-# 3. 通过 systemd-run 启动独立瞬态用户服务异步执行（零阻塞登录）
+# 2. 通过 systemd-run 启动独立瞬态用户服务异步执行（零阻塞登录）
 if [ -z "${MY_BLUEFIN_RUSTUP_BG_WORKER:-}" ] && command -v systemd-run >/dev/null 2>&1; then
     if systemd-run --user --no-block --collect --unit=my-bluefin-rustup-setup \
         --setenv=MY_BLUEFIN_RUSTUP_BG_WORKER=1 "$0" >/dev/null 2>&1; then

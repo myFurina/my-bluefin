@@ -85,22 +85,26 @@ do_reset_flatpaks() {
 }
 
 # ------------------------------------------------------------------------------
-# 动作 4：重置终端与用户开发环境 (WezTerm / OpenCode / Brew)
+# 辅助：若 chezmoi 已就绪，自动应用个人 dotfiles 与桌面配置
+# ------------------------------------------------------------------------------
+apply_chezmoi_if_ready() {
+    export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+    if command -v chezmoi >/dev/null 2>&1 && [ -d "$HOME/.local/share/chezmoi" ]; then
+        log_info "正在通过 chezmoi 恢复个人 dotfiles 与桌面设置..."
+        if chezmoi apply --force; then
+            log_success "个人 dotfiles 已通过 chezmoi 恢复！"
+        else
+            log_warn "chezmoi apply 执行出现警告，请稍后手动运行: chezmoi apply"
+        fi
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 动作 4：重置终端与用户开发环境 (字体 / Brew / Rust / chezmoi)
 # ------------------------------------------------------------------------------
 do_reset_terminal_env() {
-    log_info "正在恢复 WezTerm 终端配置、Homebrew 与开发工具链状态..."
-    if [ -f /etc/skel/.config/wezterm/wezterm.lua ]; then
-        mkdir -p "$HOME/.config/wezterm"
-        rm -f "$HOME/.wezterm.lua"
-        cp -f /etc/skel/.config/wezterm/wezterm.lua "$HOME/.config/wezterm/wezterm.lua"
-        chmod 644 "$HOME/.config/wezterm/wezterm.lua"
-    fi
-    if [ -f /etc/skel/.config/no-show-user-motd ]; then
-        mkdir -p "$HOME/.config"
-        cp -f /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
-    fi
-    rm -f "$HOME/.local/state/brew-provisioned.list" \
-        "$HOME/.local/share/ublue-os/brew-preinstall-state.json" \
+    log_info "正在恢复字体同步、Homebrew 与开发工具链状态..."
+    rm -f "$HOME/.local/share/ublue-os/brew-preinstall-state.json" \
         "$HOME/.local/share/ublue-os/brew-preinstall-pending.json" \
         "$HOME/.local/state/.rustup-init-done"
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh ]; then
@@ -110,7 +114,8 @@ do_reset_terminal_env() {
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh ]; then
         /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh 2>/dev/null || true
     fi
-    log_success "终端环境、OpenCode 启动器、Homebrew 与 Rust 工具链已恢复出厂配置！"
+    apply_chezmoi_if_ready
+    log_success "字体、Homebrew 与 Rust 工具链已恢复出厂配置！"
 }
 
 # ------------------------------------------------------------------------------
@@ -176,8 +181,10 @@ mode_nuclear_reset() {
     log_info "正在抹除当前用户所有数据与个人文件..."
     find "$HOME" -mindepth 1 -delete 2>/dev/null || true
 
-    log_info "正在重新拉取系统级出厂骨架 (/etc/skel)..."
-    cp -r /etc/skel/. "$HOME/" 2>/dev/null || true
+    if [ -d /etc/skel ]; then
+        log_info "正在重新拉取系统级出厂骨架 (/etc/skel)..."
+        cp -r /etc/skel/. "$HOME/" 2>/dev/null || true
+    fi
 
     log_info "正在重新生成标准 XDG 用户目录..."
     xdg-user-dirs-update --force 2>/dev/null || true
@@ -197,6 +204,7 @@ mode_nuclear_reset() {
     fi
 
     log_success "主目录已彻底重构为纯净开箱状态！"
+    log_info "重登录后如需恢复个人配置，请运行: chezmoi init --apply https://github.com/myFurina/dotfiles.git"
     log_info "系统正在自动退出当前图形会话以重新加载出厂用户环境..."
     sleep 2
     gnome-session-quit --logout --no-prompt 2>/dev/null || true
