@@ -119,7 +119,6 @@ modules:
   # 5. 系统底层规范化与收尾脚本
   - type: script
     scripts:
-      - preseed-brew-taps.sh
       - finalize-system.sh
 
   # 6. 原生声明式 Systemd 服务管理（仅管理本仓库增量单元；上游已默认启用的 tailscaled/ublue-user-setup/brew-preinstall 不重复声明）

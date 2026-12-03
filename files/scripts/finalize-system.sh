@@ -37,7 +37,7 @@ chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/grub2/user.cfg 2>/dev/null || true
 chmod 644 /usr/share/ublue-os/just/60-custom.just /usr/share/applications/*.desktop 2>/dev/null || true
-chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/profile.d/91-android-sdk.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf /usr/lib/systemd/user/brew-preinstall.service.d/10-preseed-taps.conf 2>/dev/null || true
+chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/profile.d/91-android-sdk.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
 # 尝试同步社区最新 Android udev 规则（先落临时文件校验非空后再覆盖，网络受限则保留仓库内置静态兜底版本）
 if curl -fsSL --connect-timeout 10 --max-time 30 \
     https://raw.githubusercontent.com/M0Rf30/android-udev-rules/main/51-android.rules \
@@ -64,5 +64,21 @@ fi
 # 彻底屏蔽 GNOME 默认 IBus 会话拉起，确保单 Fcitx5 雾凇常驻零冲突（全局屏蔽由 recipe.yml 原生 systemd 模块托管）
 rm -f /usr/lib/systemd/user/gnome-session.target.wants/org.freedesktop.IBus.session.GNOME.service
 rm -f /etc/xdg/Xwayland-session.d/10-ibus-x11
+
+# 清理上游依赖第三方 GitHub Tap 的预装 Brewfile（如 chairlift / compass / bluefin-report），
+# 确保 Homebrew 仅保留纯 homebrew/core 包并 100% 走清华 TUNA 镜像，避免 uupd 后台直连 GitHub 失败
+if [ -d /usr/share/ublue-os/homebrew/preinstall.d ]; then
+    for bf in /usr/share/ublue-os/homebrew/preinstall.d/*.Brewfile; do
+        [ -f "${bf}" ] || continue
+        if grep -Eq '^[[:space:]]*tap[[:space:]]+' "${bf}"; then
+            echo "==> 移除第三方 Tap 预装清单: $(basename "${bf}")"
+            rm -f "${bf}"
+        fi
+    done
+fi
+# 同步移除不再预装的 ChairLift 菜单入口与旧版 Compass 残余单元（防止出现失效入口）
+rm -f /usr/share/applications/io.projectbluefin.chairlift.desktop \
+      /usr/lib/systemd/user/compass.service \
+      /etc/systemd/user/graphical-session.target.wants/compass.service
 
 glib-compile-schemas --strict /usr/share/glib-2.0/schemas/
