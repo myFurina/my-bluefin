@@ -1,0 +1,6 @@
+name: android-cli
+shortdesc: 安装 Google 官方 Android CLI (android) 二进制至系统路径 (/usr/bin/android)，支持按需管理 Android SDK、构建、调试与 AI Agent 协作。
+example: |
+  - type: android-cli
+    source: local
+    target_dir: /usr/bin

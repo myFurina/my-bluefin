@@ -99,8 +99,7 @@ do_reset_terminal_env() {
         mkdir -p "$HOME/.config"
         cp -f /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
     fi
-    rm -f "$HOME/.local/state/vscode-provisioned.list" \
-        "$HOME/.local/state/brew-provisioned.list" \
+    rm -f "$HOME/.local/state/brew-provisioned.list" \
         "$HOME/.local/share/ublue-os/brew-preinstall-state.json" \
         "$HOME/.local/share/ublue-os/brew-preinstall-pending.json" \
         "$HOME/.local/state/.rustup-init-done"
@@ -108,13 +107,10 @@ do_reset_terminal_env() {
         /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh 2>/dev/null || true
     fi
     systemctl --user restart brew-preinstall.service 2>/dev/null || true
-    if [ -x /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh ]; then
-        /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh 2>/dev/null || true
-    fi
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh ]; then
         /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh 2>/dev/null || true
     fi
-    log_success "终端环境、OpenCode 启动器、Homebrew、Rust 工具链与 VS Code 扩展已恢复出厂配置！"
+    log_success "终端环境、OpenCode 启动器、Homebrew 与 Rust 工具链已恢复出厂配置！"
 }
 
 # ------------------------------------------------------------------------------
@@ -196,14 +192,8 @@ mode_nuclear_reset() {
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh ]; then
         /usr/share/ublue-os/user-setup.hooks.d/30-desktop-fonts.sh 2>/dev/null || true
     fi
-    if [ -x /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh ]; then
-        /usr/share/ublue-os/user-setup.hooks.d/40-vscode-extensions.sh 2>/dev/null || true
-    fi
     if [ -x /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh ]; then
         /usr/share/ublue-os/user-setup.hooks.d/50-rustup-init.sh 2>/dev/null || true
-    fi
-    if [ -x /usr/share/ublue-os/user-setup.hooks.d/60-android-sdk.sh ]; then
-        /usr/share/ublue-os/user-setup.hooks.d/60-android-sdk.sh 2>/dev/null || true
     fi
 
     log_success "主目录已彻底重构为纯净开箱状态！"

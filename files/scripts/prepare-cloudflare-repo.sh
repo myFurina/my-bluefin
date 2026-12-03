@@ -42,5 +42,14 @@ gpgcheck=1
 gpgkey=https://pkg.cloudflareclient.com/pubkey.gpg
 EOF
 
+# 4. 注入构建期 DNF5 并发与防慢镜像切换配置（finalize-system.sh 末尾自动清理）
+mkdir -p /etc/dnf/libdnf5.conf.d
+cat <<'EOF' > /etc/dnf/libdnf5.conf.d/99-build-speed.conf
+[main]
+max_parallel_downloads=10
+minrate=256000
+timeout=20
+EOF
+
 echo "==> Cloudflare WARP 软件源准备完成 (当前构建阶段指向: rpm/${DETECTED_VER})！"
 echo "=============================================================================="

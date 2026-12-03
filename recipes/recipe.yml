@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
 name: my-bluefin
-description: 个人的全自动 Bluefin 纯净系统（Nvidia + 原生 Chrome/VS Code/WezTerm/Clash/OpenCode + 单雾凇常驻 + 纯国内源初始化）
+description: 个人的全自动 Bluefin 纯净系统（Nvidia + 原生 Chrome/Antigravity/WezTerm/Clash/OpenCode + 单雾凇常驻 + 纯国内源初始化）
 
 base-image: ghcr.io/ublue-os/bluefin-nvidia-open
 image-version: stable
@@ -14,8 +14,6 @@ modules:
   # 1. 原生系统级软件包安装与清理（DNF）
   - type: dnf
     repos:
-      files:
-        - https://packages.microsoft.com/yumrepos/vscode/config.repo  # 微软 VS Code 官方源
       copr:
         - wezfurlong/wezterm-nightly   # WezTerm 每日构建源
         - lizardbyte/beta              # LizardByte Sunshine 官方原生 RPM 源
@@ -23,8 +21,6 @@ modules:
     install:
       packages:
         - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome（供 Antigravity 浏览器技能直接调用）
-        - code                         # 原生 VS Code
-        - openssl3-libs                # Fedora 45+ VS Code 扩展签名校验 (vsce-sign) 运行时依赖（对齐上游 bluefin-dx）
         - cloudflare-warp              # Cloudflare WARP 客户端（统一在单次事务中安装）
         - wezterm                      # WezTerm Nightly
         - sunshine                     # 原生 Sunshine 游戏串流服务端 (支持 KMS 硬件零拷贝)
@@ -49,7 +45,7 @@ modules:
         - edk2-ovmf                             # 原生 UEFI OVMF 固件
         # --- C/C++ (GCC 路线) 与 Rust + Iced 开发底座 ---
         - gdb                                   # GNU 调试器（支持 C/C++ 及 Rust 断点调试）
-        - cmake                                 # C/C++ 跨平台构建工具（配合 VS Code cmake-tools）
+        - cmake                                 # C/C++ 跨平台构建工具
         - rustup                                # Rust 工具链管理引导器 (rustup-init)
         - wayland-devel                         # Wayland 客户端编译头文件（Iced / winit）
         - libxkbcommon-devel                    # XKB 键盘布局与输入法处理头文件（Iced / winit）
@@ -85,36 +81,8 @@ modules:
   - type: antigravity
     source: local
 
-  - type: android-cmdline-tools
+  - type: android-cli
     source: local
-    packages:
-      - platform-tools
-      - platforms;android-36
-      - build-tools;36.0.0
-
-  - type: vscode-extensions
-    source: local
-    install:
-      # 界面汉化与项目管理
-      - ms-ceintl.vscode-language-pack-zh-hans
-      - alefragnani.project-manager
-
-      # C/C++ 全套核心开发套件
-      - ms-vscode.cpptools-extension-pack
-      - ms-vscode.cpptools
-      - ms-vscode.cmake-tools
-      - ms-vscode.cpp-devtools
-      - ms-vscode.cpptools-themes
-
-      # Python 全套现代开发套件
-      - ms-python.python
-      - ms-python.vscode-pylance
-      - ms-python.debugpy
-      - ms-python.vscode-python-envs
-
-      # Rust 全套现代开发套件
-      - rust-lang.rust-analyzer
-      - tamasfe.even-better-toml
 
   # 5. 系统底层规范化与收尾脚本
   - type: script

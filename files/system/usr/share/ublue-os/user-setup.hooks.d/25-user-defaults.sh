@@ -29,13 +29,18 @@ apply_defaults() {
     if [ ! -e "$HOME/.config/no-show-user-motd" ] && [ -f /etc/skel/.config/no-show-user-motd ]; then
         install -D -m 0644 /etc/skel/.config/no-show-user-motd "$HOME/.config/no-show-user-motd"
     fi
+
+    # 3. Gradle 国内镜像初始化配置：首登按 /etc/skel 补齐（不覆盖用户已有自定义）
+    if [ ! -e "$HOME/.gradle/init.d/mirrors.gradle" ] && [ -f /etc/skel/.gradle/init.d/mirrors.gradle ]; then
+        install -D -m 0644 /etc/skel/.gradle/init.d/mirrors.gradle "$HOME/.gradle/init.d/mirrors.gradle"
+    fi
 }
 
 if declare -F version-script-check >/dev/null 2>&1; then
-    version-script-check my-bluefin-defaults user 1 || exit 0
+    version-script-check my-bluefin-defaults user 2 || exit 0
     apply_defaults
-    version-script-commit my-bluefin-defaults user 1
+    version-script-commit my-bluefin-defaults user 2
 else
-    version-script my-bluefin-defaults user 1 || exit 0
+    version-script my-bluefin-defaults user 2 || exit 0
     apply_defaults
 fi
