@@ -47,6 +47,17 @@ modules:
         - freetype-devel                        # 字体渲染编译头文件
         # --- Android APK 本地构建底座 (Fedora 默认 LTS OpenJDK) ---
         - java-devel                            # Fedora 虚拟包名（自动解析为当前默认 LTS OpenJDK 开发套件）
+        # --- Niri 滚动平铺 Wayland 桌面会话 (GDM 可选切换，纯 Fedora 官方源) ---
+        - niri                                  # Niri 滚动平铺 Wayland 合成器（含 GDM 会话入口）
+        - xwayland-satellite                    # Niri 官方托管的无根 XWayland 兼容层
+        - waybar                                # 轻量级 Wayland 状态栏
+        - fuzzel                                # 原生 Wayland 应用启动器
+        - mako                                  # 轻量级 Wayland 桌面通知守护进程
+        - swaybg                                # Wayland 壁纸渲染工具
+        - swaylock                              # Wayland 锁屏工具
+        - swayidle                              # Wayland 闲置息屏/锁屏守护进程
+        - mate-polkit                           # 独立 GTK Polkit 认证弹窗代理（供 niri 下 pkexec 授权）
+        - brightnessctl                         # 屏幕背光亮度快捷键调节工具
 
   # 2. 注入系统级静态配置文件与动态配置模板（从 files/system/ 直接映射至镜像根目录 /）
   # 包含：config.env 默认配置与模板、Polkit 策略、GUI 控制台入口、镜像源与首登初始化单元
