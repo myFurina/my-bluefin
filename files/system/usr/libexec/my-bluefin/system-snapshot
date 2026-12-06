@@ -271,7 +271,7 @@ do_restore() {
     snap_name=$(jq -r '.name' "${snap_dir}/info.json")
 
     log_warn "【警告】准备将系统回滚至快照 #${target_id} [${snap_name}]"
-    log_warn "此操作将倒流所有桌面设置、输入法词库、网络凭证（Tailscale/WARP/Clash）及应用数据！"
+    log_warn "此操作将倒流所有桌面设置、输入法词库、网络凭证（Tailscale/Clash）及应用数据！"
 
     if has_gum; then
         if ! gum confirm "确定要立即还原至此快照并锁定回滚吗？"; then

@@ -47,8 +47,8 @@ run_rustup_worker() {
 
     exec >>"$HOME/.local/state/rustup-setup.log" 2>&1
 
-    export RUSTUP_DIST_SERVER="https://mirrors.ustc.edu.cn/rust-static"
-    export RUSTUP_UPDATE_ROOT="https://mirrors.ustc.edu.cn/rust-static/rustup"
+    export RUSTUP_DIST_SERVER="https://ipv4.mirrors.ustc.edu.cn/rust-static"
+    export RUSTUP_UPDATE_ROOT="https://ipv4.mirrors.ustc.edu.cn/rust-static/rustup"
 
     echo "==> [$(date '+%Y-%m-%d %H:%M:%S')] 开始检查并初始化 Rust 工具链 (USTC 镜像)..."
 

@@ -6,11 +6,6 @@ base-image: ghcr.io/ublue-os/bluefin-nvidia-open
 image-version: stable
 
 modules:
-  # 0. 动态第三方软件源环境自适应探测（自动探测 Cloudflare WARP 官方可用源并生成构建期临时配置）
-  - type: script
-    scripts:
-      - prepare-cloudflare-repo.sh
-
   # 1. 原生系统级软件包安装与清理（DNF）
   - type: dnf
     repos:
@@ -21,7 +16,6 @@ modules:
     install:
       packages:
         - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome（供 Antigravity 浏览器技能直接调用）
-        - cloudflare-warp              # Cloudflare WARP 客户端（统一在单次事务中安装）
         - wezterm                      # WezTerm Nightly
         - sunshine                     # 原生 Sunshine 游戏串流服务端 (支持 KMS 硬件零拷贝)
         - scrcpy                       # 原生安卓低延迟投屏与控制 (支持硬件加速与音频转发)
@@ -55,7 +49,7 @@ modules:
         - java-devel                            # Fedora 虚拟包名（自动解析为当前默认 LTS OpenJDK 开发套件）
 
   # 2. 注入系统级静态配置文件（从 files/system/ 直接映射至镜像根目录 /）
-  # 包含：WezTerm 配置、Brewfile、单雾凇常驻 Profile、Systemd 服务与预设、Polkit 规则、Flatpak 覆盖及首登钩子
+  # 包含：系统环境配置、Brewfile、Systemd 服务与预设、Polkit 规则、Flatpak 覆盖及首登钩子
   - type: files
     files:
       - source: system
@@ -102,15 +96,12 @@ modules:
         - virtnodedevd.socket
         - virtstoraged.socket
       disabled:
-        - warp-svc.service
         - brew-update.timer
         - brew-upgrade.timer
     user:
       enabled:
         - fcitx5.service
         - tailscale-systray.service
-      disabled:
-        - warp-desktop-svc.service
       masked:
         - org.freedesktop.IBus.session.GNOME.service
 

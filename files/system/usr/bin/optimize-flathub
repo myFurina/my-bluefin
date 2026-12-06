@@ -34,7 +34,7 @@ RESTORECON = "/usr/sbin/restorecon"
 
 DOMAIN = "dl.flathub.org"
 OFFICIAL_REPO_URL = "https://dl.flathub.org/repo/"
-MIRROR_CONTENT_URL = "https://mirrors.ustc.edu.cn/flathub"
+MIRROR_CONTENT_URL = "https://ipv4.mirrors.ustc.edu.cn/flathub"
 CANDIDATES = [
     "151.101.1.91", "151.101.65.91", "151.101.129.91",
     "151.101.193.91", "146.75.113.91", "199.232.161.91",
