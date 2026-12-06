@@ -848,8 +848,18 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 break
         except OSError:
             pass
+    if not grub_installed:
+        try:
+            sync_state = Path("/var/lib/my-bluefin/grub-sync-state")
+            if sync_state.is_file() and sync_state.read_text(encoding="utf-8", errors="ignore").strip() == "windows-present":
+                grub_installed = True
+        except OSError:
+            pass
 
     efi_current, efi_entries = read_efi_boot_state()
+    windows_detected = detect_windows_efi() or any(
+        "windows boot manager" in str(entry.get("name", "")).lower() for entry in efi_entries
+    )
 
     user_info: dict[str, object] = {}
     if os.geteuid() != 0:
@@ -882,7 +892,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "sunshine_udev_installed": Path("/etc/udev/rules.d/65-my-bluefin-sunshine.rules").is_file(),
             "flathub_mirror_timer_active": is_systemd_unit_active("flatpak-ustc-mirror.timer", user=False),
             "flathub_contenturl": flathub_contenturl,
-            "windows_efi_detected": detect_windows_efi(),
+            "windows_efi_detected": windows_detected,
             "grub_user_cfg_installed": grub_installed,
             "virtual_display_edid": read_edid_firmware_param(),
             "virtual_display_detected": detect_virtual_display_connector(cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"]),
