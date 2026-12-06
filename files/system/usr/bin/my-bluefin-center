@@ -91,6 +91,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
         super().__init__(application=app, title="My Bluefin 控制台", default_width=820, default_height=700)
         self._busy = False
+        self._loaded_ok = False
         self._suppress_dirty = False
         self._state: dict = {}
         self._efi_entries: list[dict] = []
@@ -121,6 +122,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self.spinner = Gtk.Spinner()
         self.apply_btn = Gtk.Button(label="应用更改")
         self.apply_btn.add_css_class("suggested-action")
+        self.apply_btn.set_sensitive(False)
         self.apply_btn.connect("clicked", lambda _b: self.apply_changes())
         header.pack_end(self.apply_btn)
         header.pack_end(self.spinner)
@@ -163,9 +165,10 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             title="GRUB 默认启动系统",
             model=Gtk.StringList.new(list(GRUB_DEFAULT_LABELS)),
         )
+        self.cmb_grub_default.connect("notify::selected", self._on_grub_default_changed)
         self.spn_grub_timeout = Adw.SpinRow.new_with_range(0, 60, 1)
         self.spn_grub_timeout.set_title("GRUB 菜单等待超时 (秒)")
-        self.spn_grub_timeout.set_subtitle("设为 0 可跳过倒计时立即引导默认系统")
+        self.spn_grub_timeout.set_subtitle("默认 Linux 时 0=秒进 / 1=1秒隐藏菜单(按Esc可回滚，推荐)；默认 Windows 时强制 ≥3 秒")
         grp_grub.add(self.cmb_grub)
         grp_grub.add(self.cmb_grub_default)
         grp_grub.add(self.spn_grub_timeout)
@@ -312,7 +315,8 @@ class MyBluefinWindow(Adw.ApplicationWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        for w in (self.apply_btn, self.reset_btn, self.refresh_btn):
+        self.apply_btn.set_sensitive((not busy) and self._loaded_ok)
+        for w in (self.reset_btn, self.refresh_btn):
             w.set_sensitive(not busy)
         self.btn_save_efi_order.set_sensitive(not busy and bool(self._efi_entries))
         if busy:
@@ -351,7 +355,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             idx = DUALBOOT_MODES.index(mode) if mode in DUALBOOT_MODES else 0
             self.cmb_grub.set_selected(idx)
             efi_txt = "已检测到 Windows EFI" if sys_info.get("windows_efi_detected") else "未检测到 Windows EFI"
-            cfg_txt = "user.cfg 已写入" if sys_info.get("grub_user_cfg_installed") else "未写入 user.cfg"
+            cfg_txt = "custom.cfg 已写入" if sys_info.get("grub_user_cfg_installed") else "未写入 custom.cfg"
             self.cmb_grub.set_subtitle(f"{efi_txt} · {cfg_txt}")
 
             grub_def = cfg.get("DUALBOOT_GRUB_DEFAULT", "linux")
@@ -486,6 +490,14 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         order = ",".join(str(entry["id"]) for entry in self._efi_entries)
         self.run_privileged_action(["set-efi-order", order], f"UEFI 启动顺序已保存 ({order})")
 
+    def _on_grub_default_changed(self, combo: Adw.ComboRow, _pspec) -> None:
+        if self._suppress_dirty:
+            return
+        idx = combo.get_selected()
+        if idx == 1 and int(self.spn_grub_timeout.get_value()) < 3:
+            self.spn_grub_timeout.set_value(5)
+            self.show_toast("默认设为 Windows 时至少需要 3 秒菜单，已自动设为 5 秒")
+
     def _sync_vdisp_preset_combo(self, width: int, height: int, fps: int) -> None:
         target = (width, height, fps)
         matched = 0
@@ -575,13 +587,17 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_status_loaded(self, data: dict | None, err: str | None, initial: bool) -> bool:
-        self._set_busy(False)
         if err:
+            self._set_busy(False)
             self.show_toast(f"读取状态失败: {err}")
         elif data is not None:
+            self._loaded_ok = True
             self._populate_from_state(data)
+            self._set_busy(False)
             if not initial:
                 self.show_toast("状态已刷新")
+        else:
+            self._set_busy(False)
         return False
 
     def apply_changes(self) -> None:

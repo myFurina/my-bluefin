@@ -96,7 +96,7 @@ DEFAULT_CONFIG = {
     "SUNSHINE_VIRTUAL_DISPLAY_FPS": "60",
     "SUNSHINE_VIRTUAL_DISPLAY_SCALE": "1.0",
     "DUALBOOT_GRUB_ENABLE": "auto",
-    "DUALBOOT_GRUB_TIMEOUT": "10",
+    "DUALBOOT_GRUB_TIMEOUT": "1",
     "DUALBOOT_GRUB_DEFAULT": "linux",
     "TAILSCALE_SYSTRAY_ENABLE": "true",
     "FCITX5_ENABLE": "true",
@@ -698,6 +698,13 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
         print(f"错误: 配置校验失败: {exc}", file=sys.stderr)
         return 1
 
+    if cfg["DUALBOOT_GRUB_DEFAULT"] == "windows" and int(cfg["DUALBOOT_GRUB_TIMEOUT"]) < 3:
+        print(
+            "错误: 默认启动项为 Windows 时，GRUB 等待超时不能小于 3 秒，防止无法切回 Linux。",
+            file=sys.stderr,
+        )
+        return 1
+
     atomic_write_text(CONFIG_PATH, render_config_env(cfg), mode=0o644)
 
     apply_homebrew_config(cfg["HOMEBREW_MIRROR_BASE"])
@@ -829,7 +836,12 @@ def cmd_status(_args: argparse.Namespace) -> int:
             flathub_contenturl = res.stdout.strip()
 
     grub_installed = False
-    for path in (Path("/boot/grub2/user.cfg"), Path("/boot/efi/EFI/fedora/user.cfg")):
+    for path in (
+        Path("/boot/grub2/custom.cfg"),
+        Path("/boot/efi/EFI/fedora/custom.cfg"),
+        Path("/boot/grub2/user.cfg"),
+        Path("/boot/efi/EFI/fedora/user.cfg"),
+    ):
         try:
             if path.is_file() and "Windows Boot Manager" in path.read_text(encoding="utf-8", errors="ignore"):
                 grub_installed = True
