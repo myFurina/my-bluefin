@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sunshine 原生防窥与会话自愈控制器 (UU 远程级体验，兼容 GNOME 与 niri Wayland)
-# - 首选路径: 内核虚拟显示器 (drm.edid_firmware) + 合成器原生切屏 (gdctl / niri)
-# - 兜底路径: 背光断电 (brightness=0 & bl_power=4) + 零 fork 守护
-# - 音频路由: PipeWire 原生虚拟 Sink (绝不静音物理扬声器，崩溃零后遗症)
+# Sunshine 原生防窥与会话自愈控制器 (对齐官方 Moonlight 自适应模式，兼容 GNOME 与 niri)
+# - 显示: 内置 10 模式 EDID 虚拟显示器 + 自动匹配 $SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS
+# - 兜底: 背光断电 (brightness=0 & bl_power=4) + 零 fork FIFO 守护
+# - 音频: 由 Sunshine 原生管理 sink-sunshine-stereo，退出兜底清理残留默认输出
 # ==============================================================================
 set -u
 
@@ -24,8 +24,6 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sunshine"
 
 STATE_FILE="${STATE_DIR}/saved_brightness"
 VDISP_STATE_FILE="${STATE_DIR}/virtual_display.state"
-DEFAULT_SINK_FILE="${STATE_DIR}/saved_default_sink"
-AUDIO_MOD_FILE="${RUNTIME_DIR}/audio_sink.mod"
 INHIBIT_PID_FILE="${RUNTIME_DIR}/inhibit.pid"
 GUARDIAN_PID_FILE="${RUNTIME_DIR}/guardian.pid"
 
@@ -69,50 +67,20 @@ notify_screen() {
     fi
 }
 
-# ==============================================================================
-# PipeWire 虚拟音频路由（零物理静音修改，崩溃自动回切）
-# ==============================================================================
-enable_virtual_audio() {
+recover_stuck_sunshine_audio() {
+    # 官方 Sunshine 正常退出会自动回切默认声卡；仅在异常崩溃导致默认输出仍停留在 sink-sunshine* 时兜底回切物理扬声器
     command -v pactl >/dev/null 2>&1 || return 0
-    mkdir -p "$STATE_DIR" "$RUNTIME_DIR"
     local cur_sink=""
     cur_sink=$(LC_ALL=C pactl get-default-sink 2>/dev/null || true)
-    if [ -n "$cur_sink" ] && [ "$cur_sink" != "sunshine_privacy" ] && [ ! -f "$DEFAULT_SINK_FILE" ]; then
-        echo "$cur_sink" > "$DEFAULT_SINK_FILE"
+    if [[ "$cur_sink" == sink-sunshine* ]]; then
+        local phys_sink=""
+        phys_sink=$(LC_ALL=C pactl list short sinks 2>/dev/null | awk 'tolower($2) !~ /sunshine/ {print $2; exit}' || true)
+        [ -n "$phys_sink" ] && pactl set-default-sink "$phys_sink" 2>/dev/null || true
     fi
-    if ! LC_ALL=C pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "sunshine_privacy"; then
-        local mod_id=""
-        mod_id=$(LC_ALL=C pactl load-module module-null-sink sink_name=sunshine_privacy \
-            sink_properties=device.description=Sunshine-Virtual-Audio 2>/dev/null || true)
-        [ -n "$mod_id" ] && echo "$mod_id" > "$AUDIO_MOD_FILE"
-    fi
-    pactl set-default-sink sunshine_privacy 2>/dev/null || true
-}
-
-disable_virtual_audio() {
-    command -v pactl >/dev/null 2>&1 || { rm -f "$DEFAULT_SINK_FILE" "$AUDIO_MOD_FILE"; return 0; }
-    if [ -f "$DEFAULT_SINK_FILE" ]; then
-        local saved=""
-        read -r saved < "$DEFAULT_SINK_FILE" 2>/dev/null || true
-        if [ -n "$saved" ] && LC_ALL=C pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "$saved"; then
-            pactl set-default-sink "$saved" 2>/dev/null || true
-        fi
-        rm -f "$DEFAULT_SINK_FILE"
-    fi
-    if [ -f "$AUDIO_MOD_FILE" ]; then
-        local mod_id=""
-        read -r mod_id < "$AUDIO_MOD_FILE" 2>/dev/null || true
-        [ -n "$mod_id" ] && pactl unload-module "$mod_id" 2>/dev/null || true
-        rm -f "$AUDIO_MOD_FILE"
-    fi
-    local orphan
-    for orphan in $(LC_ALL=C pactl list short modules 2>/dev/null | awk '/module-null-sink/ && /sink_name=sunshine_privacy/ {print $1}'); do
-        pactl unload-module "$orphan" 2>/dev/null || true
-    done
 }
 
 # ==============================================================================
-# 原生虚拟显示器热插拔与合成器切屏 (GNOME gdctl / niri msg output)
+# 原生虚拟显示器热插拔与自动匹配 Moonlight 分辨率/帧率
 # ==============================================================================
 find_virtual_connector_sysfs() {
     local pref="$1"
@@ -163,17 +131,71 @@ detect_physical_output() {
     echo "${fallback:-eDP-1}"
 }
 
+pick_gdctl_mode() {
+    local vconn="$1" req_w="${2:-}" req_h="${3:-}" req_fps="${4:-60}"
+    [ -n "$req_w" ] && [ -n "$req_h" ] || return 0
+    command -v gdctl >/dev/null 2>&1 || return 0
+    local out
+    out=$(gdctl show -m 2>/dev/null || true)
+    [ -n "$out" ] || return 0
+    python3 -B -c '
+import re, sys
+vconn, rw, rh, rfps, text = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
+in_mon, in_modes = False, False
+best_mode, best_diff = "", 1e9
+mon_re = re.compile(r"Monitor\s+([A-Za-z0-9-]+)\b")
+mode_re = re.compile(rf"\b({re.escape(rw)}x{re.escape(rh)}@([0-9]+(?:\.[0-9]+)?)\S*)")
+for line in text.splitlines():
+    m = mon_re.search(line)
+    if m:
+        in_mon = (m.group(1) == vconn)
+        in_modes = False
+        continue
+    if not in_mon:
+        continue
+    if "Modes" in line or "Current mode" in line or "Preferred mode" in line:
+        in_modes = True
+        continue
+    if "Preferences" in line or not line.strip():
+        in_modes = False
+        continue
+    if in_modes:
+        mm = mode_re.search(line)
+        if mm:
+            diff = abs(float(mm.group(2)) - rfps)
+            if diff < best_diff:
+                best_diff = diff
+                best_mode = mm.group(1)
+if best_mode:
+    print(best_mode)
+' "$vconn" "$req_w" "$req_h" "${req_fps:-60}" "$out" 2>/dev/null || true
+}
+
 switch_compositor_outputs() {
-    local enable_out="$1" disable_out="$2" scale="${3:-}"
+    local enable_out="$1" disable_out="$2" scale="${3:-}" req_w="${4:-}" req_h="${5:-}" req_fps="${6:-}"
     if [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1; then
         niri msg output "$enable_out" on >/dev/null 2>&1 || return 1
-        if [ -n "$scale" ]; then
-            niri msg output "$enable_out" scale "$scale" >/dev/null 2>&1 || true
+        if [ -n "$req_w" ] && [ -n "$req_h" ]; then
+            if [ -n "$req_fps" ]; then
+                niri msg output "$enable_out" mode "${req_w}x${req_h}@${req_fps}" >/dev/null 2>&1 || \
+                    niri msg output "$enable_out" mode "${req_w}x${req_h}" >/dev/null 2>&1 || true
+            else
+                niri msg output "$enable_out" mode "${req_w}x${req_h}" >/dev/null 2>&1 || true
+            fi
         fi
+        [ -n "$scale" ] && niri msg output "$enable_out" scale "$scale" >/dev/null 2>&1 || true
         [ -n "$disable_out" ] && niri msg output "$disable_out" off >/dev/null 2>&1 || true
         return 0
     fi
     if command -v gdctl >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
+        local exact_mode=""
+        exact_mode=$(pick_gdctl_mode "$enable_out" "$req_w" "$req_h" "${req_fps:-60}")
+        if [ -n "$scale" ] && [ -n "$exact_mode" ]; then
+            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$enable_out" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+        fi
+        if [ -n "$exact_mode" ]; then
+            gdctl set --logical-monitor --primary --monitor "$enable_out" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+        fi
         if [ -n "$scale" ]; then
             gdctl set --logical-monitor --primary --scale "$scale" --monitor "$enable_out" >/dev/null 2>&1 && return 0
         fi
@@ -211,7 +233,7 @@ enter_virtual_display() {
         fi
         sleep 0.25
     done
-    if [ "$ready" -eq 0 ] || ! switch_compositor_outputs "$vconn" "$pconn" "$scale"; then
+    if [ "$ready" -eq 0 ] || ! switch_compositor_outputs "$vconn" "$pconn" "$scale" "${SUNSHINE_CLIENT_WIDTH:-}" "${SUNSHINE_CLIENT_HEIGHT:-}" "${SUNSHINE_CLIENT_FPS:-}"; then
         echo detect > "${vsysfs}/status" 2>/dev/null || true
         rm -f "$VDISP_STATE_FILE"
         return 1
@@ -258,6 +280,19 @@ restore_backlight_only() {
     fi
     echo 0 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
     echo "$target_b" > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
+}
+
+restore_backlight_if_needed() {
+    if [ -n "$BACKLIGHT_DIR" ] && [ -d "$BACKLIGHT_DIR" ]; then
+        local cur_b=0 cur_p=0
+        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ] || [ -f "$STATE_FILE" ]; then
+            restore_backlight_only
+        fi
+    else
+        rm -f "$STATE_FILE"
+    fi
 }
 
 start_brightness_guardian() {
@@ -348,17 +383,14 @@ turn_off_screen() {
         return 1
     fi
 
-    enable_virtual_audio
-
     if enter_virtual_display; then
         start_idle_inhibitor
-        notify_screen "Sunshine 防窥模式" "已切换至原生虚拟显示器，物理屏幕已完全关闭，音频独立路由中"
+        notify_screen "Sunshine 防窥模式" "已切换至原生虚拟显示器，物理屏幕已完全关闭"
         return 0
     fi
 
     # 回退路径：无虚拟显示器能力时使用物理背光熄灭 + 守护
     if [ -z "$BACKLIGHT_DIR" ] || [ ! -w "${BACKLIGHT_DIR}/brightness" ]; then
-        disable_virtual_audio
         notify_screen "Sunshine 防窥错误" "虚拟显示器未就绪且背光节点无写权限" "critical"
         return 1
     fi
@@ -373,19 +405,6 @@ turn_off_screen() {
     notify_screen "Sunshine 防窥模式" "已启用背光熄屏防窥（兼容回退模式）"
 }
 
-restore_backlight_if_needed() {
-    if [ -n "$BACKLIGHT_DIR" ] && [ -d "$BACKLIGHT_DIR" ]; then
-        local cur_b=0 cur_p=0
-        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
-        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
-        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ] || [ -f "$STATE_FILE" ]; then
-            restore_backlight_only
-        fi
-    else
-        rm -f "$STATE_FILE"
-    fi
-}
-
 turn_on_screen() {
     local lock_mode="${1:-auto}"
     local had_privacy=false
@@ -395,19 +414,16 @@ turn_on_screen() {
     stop_pid_file "$GUARDIAN_PID_FILE"
     stop_pid_file "$INHIBIT_PID_FILE"
 
-    if [ -f "$VDISP_STATE_FILE" ]; then
-        leave_virtual_display || true
-    fi
+    [ -f "$VDISP_STATE_FILE" ] && leave_virtual_display || true
     restore_backlight_if_needed
-    disable_virtual_audio
 
     if [ "$lock_mode" = "always" ] || { [ "$lock_mode" = "auto" ] && [ "$had_privacy" = true ]; }; then
         pause_all_media_players
         sleep 0.2
         lock_desktop_session
-        notify_screen "Sunshine 防窥模式" "已切回物理屏幕、恢复扬声器并锁定桌面"
+        notify_screen "Sunshine 防窥模式" "已切回物理屏幕并锁定桌面"
     elif [ "$had_privacy" = true ]; then
-        notify_screen "Sunshine 防窥模式" "已恢复物理屏幕与扬声器输出"
+        notify_screen "Sunshine 防窥模式" "已恢复物理屏幕输出"
     fi
 }
 
@@ -416,7 +432,7 @@ cleanup_on_exit() {
     stop_pid_file "$INHIBIT_PID_FILE"
     [ -f "$VDISP_STATE_FILE" ] && leave_virtual_display || true
     restore_backlight_if_needed
-    disable_virtual_audio
+    recover_stuck_sunshine_audio
 }
 
 action="${1:-toggle}"
@@ -458,13 +474,10 @@ case "$action" in
     "status")
         v_en=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_ENABLE" "true")
         v_pref=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR" "auto")
-        v_w=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_WIDTH" "1920")
-        v_h=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_HEIGHT" "1080")
-        v_fps=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_FPS" "60")
         v_scale=$(read_cfg_var "SUNSHINE_VIRTUAL_DISPLAY_SCALE" "1.0")
         v_edid=$(cat /sys/module/drm/parameters/edid_firmware 2>/dev/null || true)
         echo "虚拟屏幕开关: ${v_en} (接口偏好: ${v_pref})"
-        echo "目标模式: ${v_w}x${v_h}@${v_fps}Hz (缩放 ${v_scale}x)"
+        echo "自适应模式: 自动跟随 Moonlight 客户端分辨率与帧率 (缩放 ${v_scale}x)"
         echo "内核 EDID 参数: ${v_edid:-未加载}"
         if [ -f "$VDISP_STATE_FILE" ]; then
             echo "虚拟屏幕状态: 已激活接管中"

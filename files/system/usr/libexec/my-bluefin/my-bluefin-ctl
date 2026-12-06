@@ -4,12 +4,10 @@
 import argparse
 from datetime import datetime
 import json
-import math
 import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -66,9 +64,6 @@ ALL_KEYS = (
     "SUNSHINE_PRIVACY_GUARD_INTERVAL",
     "SUNSHINE_VIRTUAL_DISPLAY_ENABLE",
     "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR",
-    "SUNSHINE_VIRTUAL_DISPLAY_WIDTH",
-    "SUNSHINE_VIRTUAL_DISPLAY_HEIGHT",
-    "SUNSHINE_VIRTUAL_DISPLAY_FPS",
     "SUNSHINE_VIRTUAL_DISPLAY_SCALE",
     "DUALBOOT_GRUB_ENABLE",
     "DUALBOOT_GRUB_TIMEOUT",
@@ -91,9 +86,6 @@ DEFAULT_CONFIG = {
     "SUNSHINE_PRIVACY_GUARD_INTERVAL": "0.5",
     "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true",
     "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": "auto",
-    "SUNSHINE_VIRTUAL_DISPLAY_WIDTH": "1920",
-    "SUNSHINE_VIRTUAL_DISPLAY_HEIGHT": "1080",
-    "SUNSHINE_VIRTUAL_DISPLAY_FPS": "60",
     "SUNSHINE_VIRTUAL_DISPLAY_SCALE": "1.0",
     "DUALBOOT_GRUB_ENABLE": "auto",
     "DUALBOOT_GRUB_TIMEOUT": "1",
@@ -134,9 +126,6 @@ CONFIG_SECTIONS = (
             ("SUNSHINE_PRIVACY_GUARD_INTERVAL", "隐私屏亮度防篡改守护轮询间隔（秒）"),
             ("SUNSHINE_VIRTUAL_DISPLAY_ENABLE", "是否启用原生虚拟显示器防窥模式 (true/false)"),
             ("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "虚拟显示器接管接口 (auto 或如 DP-1)"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_WIDTH", "虚拟显示器宽度 (640-3840，8 的倍数)"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_HEIGHT", "虚拟显示器高度 (480-2160，偶数)"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_FPS", "虚拟显示器刷新率 (30-240 Hz)"),
             ("SUNSHINE_VIRTUAL_DISPLAY_SCALE", "虚拟显示器缩放倍率 (1.0-3.0)"),
         ),
     ),
@@ -221,30 +210,6 @@ def validate_value(key: str, raw: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9-]+", value):
             raise ValueError(f"{key} must be 'auto' or a DRM connector name like 'DP-1'")
         return "auto" if value.lower() == "auto" else value
-
-    if key == "SUNSHINE_VIRTUAL_DISPLAY_WIDTH":
-        if not value.isdigit():
-            raise ValueError(f"{key} must be an integer between 640 and 3840")
-        w = int(value)
-        if not (640 <= w <= 3840) or w % 8 != 0:
-            raise ValueError(f"{key} must be between 640 and 3840 and divisible by 8")
-        return str(w)
-
-    if key == "SUNSHINE_VIRTUAL_DISPLAY_HEIGHT":
-        if not value.isdigit():
-            raise ValueError(f"{key} must be an integer between 480 and 2160")
-        h = int(value)
-        if not (480 <= h <= 2160) or h % 2 != 0:
-            raise ValueError(f"{key} must be an even integer between 480 and 2160")
-        return str(h)
-
-    if key == "SUNSHINE_VIRTUAL_DISPLAY_FPS":
-        if not value.isdigit():
-            raise ValueError(f"{key} must be an integer between 30 and 240")
-        fps = int(value)
-        if not (30 <= fps <= 240):
-            raise ValueError(f"{key} must be between 30 and 240")
-        return str(fps)
 
     if key == "SUNSHINE_VIRTUAL_DISPLAY_SCALE":
         try:
@@ -500,105 +465,22 @@ def detect_virtual_display_connector(pref: str) -> str:
     return ""
 
 
-def _make_edid_dtd(
-    pclk_10khz: int,
-    h_act: int,
-    h_blank: int,
-    h_fp: int,
-    h_sync: int,
-    v_act: int,
-    v_blank: int,
-    v_fp: int,
-    v_sync: int,
-    flags: int,
-) -> bytes:
-    """Build an 18-byte EDID Detailed Timing Descriptor."""
-    h_mm, v_mm = 530, 300
-    return bytes([
-        pclk_10khz & 0xFF,
-        (pclk_10khz >> 8) & 0xFF,
-        h_act & 0xFF,
-        h_blank & 0xFF,
-        ((h_act >> 8) << 4) | (h_blank >> 8),
-        v_act & 0xFF,
-        v_blank & 0xFF,
-        ((v_act >> 8) << 4) | (v_blank >> 8),
-        h_fp & 0xFF,
-        h_sync & 0xFF,
-        ((v_fp & 0xF) << 4) | (v_sync & 0xF),
-        ((h_fp >> 8) << 6) | ((h_sync >> 8) << 4) | ((v_fp >> 4) << 2) | (v_sync >> 4),
-        h_mm & 0xFF,
-        v_mm & 0xFF,
-        ((h_mm >> 8) << 4) | (v_mm >> 8),
-        0,
-        0,
-        flags,
-    ])
-
-
-def generate_custom_edid(width: int, height: int, fps: int) -> bytes:
-    """Generate a standards-compliant 256-byte EDID 1.4 + CTA-861 binary via CVT-RB."""
-    h_blank, h_fp, h_sync = 160, 48, 32
-    v_fp, v_sync = 3, 5
-    h_period_est = (1_000_000.0 / fps - 460.0) / height
-    v_blank = max(math.ceil(460.0 / h_period_est) + 1, v_fp + v_sync + 6)
-    pclk_10khz = round((width + h_blank) * (height + v_blank) * fps / 10_000.0)
-    if pclk_10khz > 65535:
-        mhz = pclk_10khz / 100.0
-        raise ValueError(
-            f"{width}x{height}@{fps}Hz 像素时钟 ({mhz:.1f} MHz) 超过单路 EDID 上限 (655 MHz)，"
-            "请降低分辨率或刷新率"
-        )
-
-    b0 = bytearray(128)
-    b0[0:8] = bytes.fromhex("00ffffffffffff00")
-    b0[8:10] = struct.pack(">H", (19 << 10) | (21 << 5) | 14)  # "SUN"
-    b0[10:12] = struct.pack("<H", 0x0001)
-    b0[12:16] = struct.pack("<I", 1)
-    b0[16:18] = bytes([1, 36])
-    b0[18:20] = bytes([1, 4])
-    b0[20:25] = bytes([0xA5, 53, 30, 0x78, 0x06])
-    b0[25:35] = bytes.fromhex("ee91a3544c99260f5054")
-    b0[35:38] = bytes([0x21, 0x08, 0x00])
-    b0[38:54] = bytes([0xD1, 0xC0, 0xA9, 0xC0, 0x81, 0xC0, 0x81, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01])
-    b0[54:72] = _make_edid_dtd(pclk_10khz, width, h_blank, h_fp, h_sync, height, v_blank, v_fp, v_sync, 0x1A)
-    b0[72:90] = _make_edid_dtd(14850, 1920, 280, 88, 44, 1080, 45, 4, 5, 0x1E)
-
-    min_v = min(48, fps)
-    max_v = min(255, max(120, fps))
-    max_h_khz = min(255, max(180, math.ceil((pclk_10khz * 10) / (width + h_blank)) + 10))
-    max_pclk_10mhz = min(255, max(30, math.ceil(max(pclk_10khz, 29700) / 1000.0)))
-    b0[90:108] = bytes([
-        0x00, 0x00, 0x00, 0xFD, 0x00,
-        min_v, max_v, 30, max_h_khz, max_pclk_10mhz,
-        0x01, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-    ])
-    b0[108:126] = bytes([0x00, 0x00, 0x00, 0xFC, 0x00]) + b"SunshineV\n".ljust(13, b" ")
-    b0[126] = 1
-    b0[127] = (-sum(b0[:127])) & 0xFF
-
-    b1 = bytearray(128)
-    b1[0:4] = bytes([0x02, 0x03, 8, 0x41])
-    b1[4:8] = bytes([0x43, 16, 63, 4])
-    b1[8:26] = _make_edid_dtd(24150, 2560, 160, 48, 32, 1440, 41, 3, 5, 0x1A)
-    b1[127] = (-sum(b1[:127])) & 0xFF
-    return bytes(b0) + bytes(b1)
-
-
-def apply_virtual_display_config(
-    enable: bool,
-    connector_pref: str,
-    width: int,
-    height: int,
-    fps: int,
-) -> None:
-    """Persist custom CVT-RB EDID and live-apply drm.edid_firmware without reboot."""
+def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
+    """Persist built-in multi-mode EDID and live-apply drm.edid_firmware without reboot."""
     tmpfiles_conf = Path("/etc/tmpfiles.d/99-sunshine-virtual-display.conf")
-    fw_root = Path("/etc/my-bluefin/firmware")
-    custom_edid_file = fw_root / "edid" / "sunshine-custom.bin"
+    legacy_fw_root = Path("/etc/my-bluefin/firmware")
     fw_path_param = Path("/sys/module/firmware_class/parameters/path")
     param_path = Path("/sys/module/drm/parameters/edid_firmware")
     cur_edid = read_edid_firmware_param()
+
+    if legacy_fw_root.exists():
+        shutil.rmtree(legacy_fw_root, ignore_errors=True)
+    if fw_path_param.is_file():
+        try:
+            if fw_path_param.read_text(encoding="utf-8", errors="ignore").strip() == str(legacy_fw_root):
+                fw_path_param.write_text("", encoding="utf-8")
+        except OSError:
+            pass
 
     if not enable:
         if tmpfiles_conf.exists():
@@ -608,12 +490,6 @@ def apply_virtual_display_config(
                 param_path.write_text("", encoding="utf-8")
             except OSError as exc:
                 print(f"[warn] 清理 edid_firmware 失败: {exc}", file=sys.stderr)
-        if fw_path_param.is_file():
-            try:
-                if fw_path_param.read_text(encoding="utf-8", errors="ignore").strip() == str(fw_root):
-                    fw_path_param.write_text("", encoding="utf-8")
-            except OSError:
-                pass
         old_conn = cur_edid.split(":", 1)[0].strip() if ":" in cur_edid else ""
         if old_conn and not old_conn.startswith("eDP-"):
             for st in Path("/sys/class/drm").glob(f"card*-{old_conn}/status"):
@@ -623,38 +499,22 @@ def apply_virtual_display_config(
                     pass
         return
 
-    edid_bytes = generate_custom_edid(width, height, fps)
     conn = detect_virtual_display_connector(connector_pref)
     if not conn:
         print("[warn] 未探测到可用的核显/A卡空闲 DP 接口，跳过虚拟显示器 EDID 配置", file=sys.stderr)
         return
 
-    custom_edid_file.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(fw_root, 0o755)
-    os.chmod(custom_edid_file.parent, 0o755)
-    fd, tmp_name = tempfile.mkstemp(prefix=".sunshine-custom.", dir=str(custom_edid_file.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(edid_bytes)
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, custom_edid_file)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-
-    value = f"{conn}:edid/sunshine-custom.bin"
+    edid_file = (
+        "edid/sunshine-virtual.bin"
+        if Path("/usr/lib/firmware/edid/sunshine-virtual.bin").is_file()
+        else "edid/1920x1080.bin"
+    )
+    value = f"{conn}:{edid_file}"
     atomic_write_text(
         tmpfiles_conf,
-        f"w /sys/module/firmware_class/parameters/path - - - - {fw_root}\n"
         f"w /sys/module/drm/parameters/edid_firmware - - - - {value}\n",
         mode=0o644,
     )
-    if fw_path_param.is_file():
-        try:
-            fw_path_param.write_text(str(fw_root), encoding="utf-8")
-        except OSError as exc:
-            print(f"[warn] 即时写入 firmware_class.path 失败: {exc}", file=sys.stderr)
     if param_path.is_file():
         try:
             param_path.write_text(value, encoding="utf-8")
@@ -751,17 +611,10 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
             "--subsystem-match=backlight",
         ])
 
-    try:
-        apply_virtual_display_config(
-            enable=(cfg["SUNSHINE_VIRTUAL_DISPLAY_ENABLE"] == "true"),
-            connector_pref=cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"],
-            width=int(cfg["SUNSHINE_VIRTUAL_DISPLAY_WIDTH"]),
-            height=int(cfg["SUNSHINE_VIRTUAL_DISPLAY_HEIGHT"]),
-            fps=int(cfg["SUNSHINE_VIRTUAL_DISPLAY_FPS"]),
-        )
-    except ValueError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
-        return 1
+    apply_virtual_display_config(
+        enable=(cfg["SUNSHINE_VIRTUAL_DISPLAY_ENABLE"] == "true"),
+        connector_pref=cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"],
+    )
 
     grub_sync = Path("/usr/libexec/my-bluefin/sync-grub-user-cfg")
     if grub_sync.is_file() and os.access(grub_sync, os.X_OK):
