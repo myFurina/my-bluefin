@@ -470,7 +470,7 @@ def read_edid_firmware_param() -> str:
 
 
 def detect_virtual_display_connector(pref: str) -> str:
-    """Resolve explicit or auto-selected iGPU DP connector name (e.g. 'DP-1')."""
+    """Resolve explicit or auto-selected free HDMI-A (preferred) or iGPU DP connector."""
     if pref != "auto":
         return pref
 
@@ -480,6 +480,20 @@ def detect_virtual_display_connector(pref: str) -> str:
     if not drm_root.is_dir():
         return ""
 
+    # 1. 优先选用空闲 HDMI 接口（无 DisplayPort DPCD 链路带宽裁剪，支持全量多分辨率/120Hz）
+    for conn_dir in sorted(drm_root.glob("card*-HDMI-A-*")):
+        name = conn_dir.name
+        if "-" not in name:
+            continue
+        _card_name, conn_name = name.split("-", 1)
+        try:
+            status = (conn_dir / "status").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if status == "disconnected" or conn_name == edid_conn:
+            return conn_name
+
+    # 2. 回退探测核显 / A 卡空闲 DP 接口
     for conn_dir in sorted(drm_root.glob("card*-DP-*")):
         name = conn_dir.name
         if "-" not in name:
@@ -544,7 +558,7 @@ def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
 
     conn = detect_virtual_display_connector(connector_pref)
     if not conn:
-        print("[warn] 未探测到可用的核显/A卡空闲 DP 接口，跳过虚拟显示器 EDID 配置", file=sys.stderr)
+        print("[warn] 未探测到可用的空闲 HDMI / DP 接口，跳过虚拟显示器 EDID 配置", file=sys.stderr)
         return
 
     if Path("/usr/lib/firmware/edid/virtual-display.bin").is_file():

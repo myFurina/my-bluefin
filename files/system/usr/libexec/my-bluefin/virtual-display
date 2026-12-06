@@ -73,6 +73,21 @@ find_virtual_connector_sysfs() {
     local edid_param="" edid_conn=""
     [ -r /sys/module/drm/parameters/edid_firmware ] && edid_param=$(cat /sys/module/drm/parameters/edid_firmware 2>/dev/null || true)
     [[ "$edid_param" == *:* ]] && edid_conn="${edid_param%%:*}"
+
+    # 1. 优先选用空闲 HDMI 接口（支持完整 16:9/20:9/16:10 与 120Hz EDID）
+    for d in /sys/class/drm/card*-HDMI-A-*; do
+        [ -w "${d}/status" ] || continue
+        local base conn_name st=""
+        base=$(basename "$d")
+        conn_name="${base#*-}"
+        st=$(cat "${d}/status" 2>/dev/null || true)
+        if [ "$conn_name" = "$edid_conn" ] || [ "$st" = "disconnected" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+
+    # 2. 回退探测核显 / A 卡空闲 DP 接口
     for d in /sys/class/drm/card*-DP-*; do
         [ -w "${d}/status" ] || continue
         local base card_name conn_name drv=""
@@ -94,6 +109,30 @@ find_virtual_connector_sysfs() {
     return 1
 }
 
+resolve_gdctl_connector() {
+    local drm_conn="$1" wait_ready="${2:-false}" alt="$1" out=""
+    [[ "$drm_conn" == HDMI-A-* ]] && alt="HDMI-${drm_conn#HDMI-A-}"
+    if ! command -v gdctl >/dev/null 2>&1; then
+        echo "$alt"
+        return 0
+    fi
+    local tries=1
+    [ "$wait_ready" = "true" ] && tries=8
+    for _ in $(seq 1 "$tries"); do
+        out=$(gdctl show 2>/dev/null || true)
+        if grep -qE "Monitor[[:space:]]+${drm_conn}[[:space:]]" <<< "$out"; then
+            echo "$drm_conn"
+            return 0
+        fi
+        if [ "$alt" != "$drm_conn" ] && grep -qE "Monitor[[:space:]]+${alt}[[:space:]]" <<< "$out"; then
+            echo "$alt"
+            return 0
+        fi
+        [ "$tries" -gt 1 ] && sleep 0.25
+    done
+    echo "$alt"
+}
+
 detect_physical_output() {
     local exclude="$1" fallback=""
     for d in /sys/class/drm/card*-*; do
@@ -113,18 +152,25 @@ detect_physical_output() {
 
 pick_gdctl_mode() {
     local vconn="$1" req_w="${2:-}" req_h="${3:-}" req_fps="${4:-60}"
-    [ -n "$req_w" ] && [ -n "$req_h" ] || return 0
     command -v gdctl >/dev/null 2>&1 || return 0
     local out
     out=$(gdctl show -m 2>/dev/null || true)
     [ -n "$out" ] || return 0
     python3 -B -c '
 import re, sys
-vconn, rw, rh, rfps, text = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
+vconn = sys.argv[1]
+rw = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+rh = int(sys.argv[3]) if sys.argv[3].isdigit() else 0
+try:
+    rfps = float(sys.argv[4]) if sys.argv[4] else 60.0
+except ValueError:
+    rfps = 60.0
+text = sys.argv[5]
+
 in_mon, in_modes = False, False
-best_mode, best_diff = "", 1e9
+modes = []
 mon_re = re.compile(r"Monitor\s+([A-Za-z0-9-]+)\b")
-mode_re = re.compile(rf"\b({re.escape(rw)}x{re.escape(rh)}@([0-9]+(?:\.[0-9]+)?)\S*)")
+mode_re = re.compile(r"\b((\d+)x(\d+)@([0-9]+(?:\.[0-9]+)?)\S*)")
 for line in text.splitlines():
     m = mon_re.search(line)
     if m:
@@ -142,12 +188,39 @@ for line in text.splitlines():
     if in_modes:
         mm = mode_re.search(line)
         if mm:
-            diff = abs(float(mm.group(2)) - rfps)
-            if diff < best_diff:
-                best_diff = diff
-                best_mode = mm.group(1)
-if best_mode:
-    print(best_mode)
+            modes.append((mm.group(1), int(mm.group(2)), int(mm.group(3)), float(mm.group(4))))
+
+if not modes:
+    sys.exit(0)
+
+if rw <= 0 or rh <= 0:
+    # 未指定目标尺寸时优先选 1920x1080 最高刷新率，避免退回 1024x768 等小尺寸
+    fhd = [m for m in modes if m[1] == 1920 and m[2] == 1080]
+    pool = fhd if fhd else ([m for m in modes if m[1] > 1024 and m[2] > 768] or modes)
+    best = max(pool, key=lambda m: (m[3], m[1] * m[2]))
+    print(best[0])
+    sys.exit(0)
+
+exact = [m for m in modes if m[1] == rw and m[2] == rh]
+if exact:
+    best = min(exact, key=lambda m: abs(m[3] - rfps))
+    print(best[0])
+    sys.exit(0)
+
+pool = [m for m in modes if m[1] > 1024 and m[2] > 768] or modes
+req_ratio = rw / rh
+req_area = rw * rh
+best = min(
+    pool,
+    key=lambda m: (
+        0 if abs((m[1] / m[2]) - req_ratio) < 0.08 else 1,
+        round(abs((m[1] / m[2]) - req_ratio), 4),
+        round(abs(m[3] - rfps), 1),
+        0 if m[1] >= rw and m[2] >= rh else 1,
+        abs(m[1] * m[2] - req_area),
+    ),
+)
+print(best[0])
 ' "$vconn" "$req_w" "$req_h" "${req_fps:-60}" "$out" 2>/dev/null || true
 }
 
@@ -182,37 +255,40 @@ switch_compositor_outputs() {
     fi
 
     if command -v gdctl >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
+        local g_vconn g_pconn
+        g_pconn=$(resolve_gdctl_connector "$pconn" false)
         if [ "$mode" = "off" ]; then
-            gdctl set --logical-monitor --primary --monitor "$pconn" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --monitor "$g_pconn" >/dev/null 2>&1 && return 0
             return 1
         fi
+        g_vconn=$(resolve_gdctl_connector "$vconn" true)
         local exact_mode=""
-        exact_mode=$(pick_gdctl_mode "$vconn" "$req_w" "$req_h" "${req_fps:-60}")
+        exact_mode=$(pick_gdctl_mode "$g_vconn" "$req_w" "$req_h" "${req_fps:-60}")
 
-        if [ "$mode" = "extend" ] && [ -n "$pconn" ]; then
+        if [ "$mode" = "extend" ] && [ -n "$g_pconn" ]; then
             local -a v_args=()
             [ -n "$scale" ] && v_args+=(--scale "$scale")
             if [ -n "$exact_mode" ]; then
-                gdctl set --logical-monitor --primary --monitor "$pconn" \
-                    --logical-monitor --right-of "$pconn" "${v_args[@]}" --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+                gdctl set --logical-monitor --primary --monitor "$g_pconn" \
+                    --logical-monitor --right-of "$g_pconn" "${v_args[@]}" --monitor "$g_vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
             fi
-            gdctl set --logical-monitor --primary --monitor "$pconn" \
-                --logical-monitor --right-of "$pconn" "${v_args[@]}" --monitor "$vconn" >/dev/null 2>&1 && return 0
-            gdctl set --logical-monitor --primary --monitor "$pconn" \
-                --logical-monitor --right-of "$pconn" --monitor "$vconn" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --monitor "$g_pconn" \
+                --logical-monitor --right-of "$g_pconn" "${v_args[@]}" --monitor "$g_vconn" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --monitor "$g_pconn" \
+                --logical-monitor --right-of "$g_pconn" --monitor "$g_vconn" >/dev/null 2>&1 && return 0
             return 1
         fi
 
         if [ -n "$scale" ] && [ -n "$exact_mode" ]; then
-            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$g_vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
         fi
         if [ -n "$exact_mode" ]; then
-            gdctl set --logical-monitor --primary --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --monitor "$g_vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
         fi
         if [ -n "$scale" ]; then
-            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$vconn" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$g_vconn" >/dev/null 2>&1 && return 0
         fi
-        gdctl set --logical-monitor --primary --monitor "$vconn" >/dev/null 2>&1 && return 0
+        gdctl set --logical-monitor --primary --monitor "$g_vconn" >/dev/null 2>&1 && return 0
     fi
     return 1
 }

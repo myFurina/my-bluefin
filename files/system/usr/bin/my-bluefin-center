@@ -297,7 +297,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             description="同步 DRM udev 权限规则、/etc/tmpfiles.d 与内核 drm.edid_firmware 参数。",
         )
         self.sw_virtual_display = Adw.SwitchRow(title="启用原生内核虚拟显示器 (EDID + DRM 权限)")
-        self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动选核显空闲口，或填 DP-1 / HDMI-A-1）")
+        self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动优先空闲 HDMI，或填 HDMI-A-1 / DP-1）")
         grp_vdisp_sys.add(self.sw_virtual_display)
         grp_vdisp_sys.add(self.ent_virtual_connector)
         page.add(grp_vdisp_sys)
