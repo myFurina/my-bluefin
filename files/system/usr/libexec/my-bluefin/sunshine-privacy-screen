@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sunshine 物理屏幕防窥控制中心 (Sunshine Privacy Screen Controller)
-#
-# 功能特性：
-# 1. 物理背光断电级熄屏 (brightness=0 & bl_power=4)，不破坏 GPU 渲染与 KMS 抓屏
-# 2. 串流防窥期间自动屏蔽 GNOME 亮度快捷键 (Fn+亮度加/减) 与内核 ACPI 亮度切换，杜绝闪屏
-# 3. 智能记忆与精准还原关屏前的原始亮度、快捷键与节能策略，断开或退出时无感复原
-# 4. 零子进程开销 (Bash 内置 read) 背光守护，运行时锁存于 XDG_RUNTIME_DIR
+# Sunshine 防窥与会话自愈控制器 (UU 远程级省心模式，兼容 GNOME 与 niri Wayland)
 # ==============================================================================
 set -u
 
-# 确保在 systemd ExecStopPost 或 Sunshine 子进程中调用时能正常连接用户运行时目录与 D-Bus / PulseAudio (供 pactl、gsettings 与 notify-send 使用)
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 fi
@@ -24,28 +17,19 @@ fi
 STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sunshine"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sunshine"
 STATE_FILE="${STATE_DIR}/saved_brightness"
-AMBIENT_STATE_FILE="${STATE_DIR}/saved_ambient_enabled"
 AUDIO_STATE_FILE="${STATE_DIR}/saved_audio_mute"
 INHIBIT_PID_FILE="${RUNTIME_DIR}/inhibit.pid"
 GUARDIAN_PID_FILE="${RUNTIME_DIR}/guardian.pid"
-KEYS_LOCK_FILE="${RUNTIME_DIR}/keys.locked"
 UNLOCK_WATCHER_PID_FILE="${RUNTIME_DIR}/unlock_watcher.pid"
-
-BRIGHTNESS_KEYS=(
-    "screen-brightness-up"
-    "screen-brightness-down"
-    "screen-brightness-up-monitor"
-    "screen-brightness-down-monitor"
-    "screen-brightness-cycle"
-    "screen-brightness-cycle-monitor"
-)
 
 read_guard_interval() {
     local cfg_file="/etc/my-bluefin/config.env"
     local val="0.5"
     if [ -f "$cfg_file" ]; then
         local raw=""
-        raw=$(grep -E '^[[:space:]]*SUNSHINE_PRIVACY_GUARD_INTERVAL=' "$cfg_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
+        raw=$(grep -E '^[[:space:]]*SUNSHINE_PRIVACY_GUARD_INTERVAL=' "$cfg_file" 2>/dev/null \
+            | tail -n 1 | cut -d'=' -f2- \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
         if [[ "$raw" =~ ^[0-9]+([.][0-9]+)?$ ]] && [ "$raw" != "0" ] && [ "$raw" != "0.0" ]; then
             val="$raw"
         fi
@@ -74,240 +58,209 @@ stop_pid_file() {
     fi
 }
 
-lock_brightness_keys() {
-    mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
-    # 1. 临时屏蔽 GNOME Shell 屏幕亮度调节快捷键（彻底拦截 Fn+亮度加/减 触发亮屏闪烁）
-    if command -v gsettings >/dev/null 2>&1; then
-        for key in "${BRIGHTNESS_KEYS[@]}"; do
-            gsettings set org.gnome.shell.keybindings "$key" "[]" 2>/dev/null || true
-        done
-        # 记忆用户原有的环境光自适应配置并临时关闭（idle-dim 已由 systemd-inhibit 阻断，无需改动）
-        if [ ! -f "$AMBIENT_STATE_FILE" ]; then
-            local orig_ambient=""
-            orig_ambient=$(gsettings get org.gnome.settings-daemon.plugins.power ambient-enabled 2>/dev/null || true)
-            if [ "$orig_ambient" = "true" ] || [ "$orig_ambient" = "false" ]; then
-                echo "$orig_ambient" > "$AMBIENT_STATE_FILE"
-            fi
-        fi
-        gsettings set org.gnome.settings-daemon.plugins.power ambient-enabled false 2>/dev/null || true
+notify_screen() {
+    local title="$1" message="$2" urgency="${3:-normal}" icon="${4:-display-symbolic}"
+    echo "[$title] $message"
+    if command -v notify-send >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
+        notify-send -u "$urgency" -i "$icon" "$title" "$message" 2>/dev/null || true
     fi
-
-    # 2. 若内核 ACPI video 驱动暴露了硬件按键开关，同步关闭内核态亮度直调
-    if [ -w "/sys/module/video/parameters/brightness_switch_enabled" ]; then
-        echo N > /sys/module/video/parameters/brightness_switch_enabled 2>/dev/null || true
-    fi
-
-    touch "$KEYS_LOCK_FILE"
 }
 
-unlock_brightness_keys() {
-    if command -v gsettings >/dev/null 2>&1; then
-        for key in "${BRIGHTNESS_KEYS[@]}"; do
-            gsettings reset org.gnome.shell.keybindings "$key" 2>/dev/null || true
-        done
-        # 精准还原用户原有的环境光自适应偏好，绝不覆盖用户个性化设置
-        if [ -f "$AMBIENT_STATE_FILE" ]; then
-            local saved_ambient=""
-            read -r saved_ambient < "$AMBIENT_STATE_FILE" 2>/dev/null || true
-            if [ "$saved_ambient" = "true" ] || [ "$saved_ambient" = "false" ]; then
-                gsettings set org.gnome.settings-daemon.plugins.power ambient-enabled "$saved_ambient" 2>/dev/null || true
-            fi
-            rm -f "$AMBIENT_STATE_FILE"
+detect_backlight_dir() {
+    local preferred=(
+        "/sys/class/backlight/nvidia_wmi_ec_backlight"
+        "/sys/class/backlight/intel_backlight"
+    )
+    for d in "${preferred[@]}" /sys/class/backlight/amdgpu_bl* /sys/class/backlight/*; do
+        if [ -d "$d" ] && [ -r "$d/brightness" ] && [ -r "$d/max_brightness" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_session_id() {
+    if [ -n "${XDG_SESSION_ID:-}" ]; then
+        echo "$XDG_SESSION_ID"
+        return 0
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        loginctl show-user "$UID" -p Display --value 2>/dev/null | awk '{print $1}' || true
+    fi
+}
+
+is_gnome_screensaver_active() {
+    command -v dbus-send >/dev/null 2>&1 || return 1
+    dbus-send --session --dest=org.gnome.ScreenSaver --type=method_call --print-reply \
+        /org/gnome/ScreenSaver org.gnome.ScreenSaver.GetActive 2>/dev/null \
+        | grep -q 'boolean[[:space:]]\+true'
+}
+
+is_session_locked() {
+    if is_gnome_screensaver_active; then
+        return 0
+    fi
+    local sid
+    sid=$(get_session_id)
+    if [ -n "$sid" ] && command -v loginctl >/dev/null 2>&1; then
+        if [ "$(loginctl show-session "$sid" -p LockedHint --value 2>/dev/null || true)" = "yes" ]; then
+            return 0
         fi
     fi
-
-    if [ -w "/sys/module/video/parameters/brightness_switch_enabled" ]; then
-        echo Y > /sys/module/video/parameters/brightness_switch_enabled 2>/dev/null || true
+    if pgrep -u "$UID" -x 'hyprlock|swaylock|gtklock' >/dev/null 2>&1; then
+        return 0
     fi
+    return 1
+}
 
-    rm -f "$KEYS_LOCK_FILE"
+lock_desktop_session() {
+    if command -v dbus-send >/dev/null 2>&1; then
+        if dbus-send --session --dest=org.gnome.ScreenSaver --type=method_call --print-reply \
+            /org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        local sid
+        sid=$(get_session_id)
+        if [ -n "$sid" ]; then
+            loginctl lock-session "$sid" 2>/dev/null || true
+        else
+            loginctl lock-session 2>/dev/null || true
+        fi
+    fi
+    sleep 0.4
+    if ! is_session_locked; then
+        if command -v hyprlock >/dev/null 2>&1; then
+            setsid hyprlock </dev/null >/dev/null 2>&1 &
+        elif command -v swaylock >/dev/null 2>&1; then
+            setsid swaylock -f </dev/null >/dev/null 2>&1 &
+        fi
+    fi
 }
 
 mute_physical_audio() {
+    command -v pactl >/dev/null 2>&1 || return 0
     mkdir -p "$STATE_DIR"
-    if command -v pactl >/dev/null 2>&1; then
-        local sinks
-        # 仅筛选物理扬声器/耳机通道，绝不静音 Sunshine 虚拟串流声卡 (sink-sunshine-stereo / surround)
-        # 强制 LC_ALL=C 避免中文等本地化输出导致解析失败
-        sinks=$(LC_ALL=C pactl list short sinks 2>/dev/null | awk 'tolower($2) !~ /sunshine/ {print $2}' || true)
-        if [ -n "$sinks" ]; then
-            if [ ! -f "$AUDIO_STATE_FILE" ]; then
-                : > "$AUDIO_STATE_FILE"
-                for s in $sinks; do
-                    local m=""
-                    m=$(LC_ALL=C pactl get-sink-mute "$s" 2>/dev/null | awk '{print $2}' || true)
-                    if [ "$m" = "yes" ] || [ "$m" = "no" ]; then
-                        echo "${s} ${m}" >> "$AUDIO_STATE_FILE"
-                    fi
-                done
+    local sinks
+    sinks=$(LC_ALL=C pactl list short sinks 2>/dev/null | awk 'tolower($2) !~ /sunshine/ {print $2}' || true)
+    [ -n "$sinks" ] || return 0
+    if [ ! -f "$AUDIO_STATE_FILE" ]; then
+        : > "$AUDIO_STATE_FILE"
+        for s in $sinks; do
+            local m=""
+            m=$(LC_ALL=C pactl get-sink-mute "$s" 2>/dev/null | awk '{print $2}' || true)
+            if [ "$m" = "yes" ] || [ "$m" = "no" ]; then
+                echo "${s} ${m}" >> "$AUDIO_STATE_FILE"
             fi
-            for s in $sinks; do
-                pactl set-sink-mute "$s" 1 2>/dev/null || true
-            done
-        fi
+        done
     fi
+    for s in $sinks; do
+        pactl set-sink-mute "$s" 1 2>/dev/null || true
+    done
 }
 
 restore_physical_audio() {
-    if [ -f "$AUDIO_STATE_FILE" ] && command -v pactl >/dev/null 2>&1; then
-        while read -r s m; do
-            [ -n "${s:-}" ] || continue
-            if [ "${m:-}" = "no" ]; then
-                pactl set-sink-mute "$s" 0 2>/dev/null || true
-            elif [ "${m:-}" = "yes" ]; then
-                pactl set-sink-mute "$s" 1 2>/dev/null || true
-            fi
+    [ -f "$AUDIO_STATE_FILE" ] || return 0
+    if command -v pactl >/dev/null 2>&1; then
+        while read -r sink_name prev_mute; do
+            [ -n "$sink_name" ] || continue
+            case "$prev_mute" in
+                yes) pactl set-sink-mute "$sink_name" 1 2>/dev/null || true ;;
+                no)  pactl set-sink-mute "$sink_name" 0 2>/dev/null || true ;;
+            esac
         done < "$AUDIO_STATE_FILE"
     fi
     rm -f "$AUDIO_STATE_FILE"
 }
 
-stop_unlock_watcher() {
-    stop_pid_file "$UNLOCK_WATCHER_PID_FILE"
+pause_all_media_players() {
+    if command -v playerctl >/dev/null 2>&1; then
+        playerctl pause -a >/dev/null 2>&1 || true
+    fi
+    if command -v busctl >/dev/null 2>&1; then
+        local name
+        for name in $(busctl --user list --no-legend 2>/dev/null | awk '$1 ~ /^org\.mpris\.MediaPlayer2\./ {print $1}'); do
+            busctl --user call "$name" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Pause >/dev/null 2>&1 || true
+        done
+    fi
 }
 
 start_unlock_watcher() {
-    stop_unlock_watcher
+    stop_pid_file "$UNLOCK_WATCHER_PID_FILE"
     mkdir -p "$RUNTIME_DIR"
-    # 后台轻量监听 GNOME 锁屏解除事件 (ActiveChanged -> false)
-    # 放入独立 user scope（脱离 sunshine.service cgroup，防止停止串流时误杀解锁恢复监听），并关闭继承 stdio 句柄
+    local self_path
+    self_path="$(readlink -f "$0")"
     local watcher_script='
         set -u
-        restore_audio_cmd="$1"
+        self_cmd="$1"
         pid_file="$2"
-        if command -v dbus-monitor >/dev/null 2>&1; then
-            mon_cmd=(dbus-monitor)
-            if command -v stdbuf >/dev/null 2>&1; then
-                mon_cmd=(stdbuf -oL -eL dbus-monitor)
+        fifo="$3"
+        trap "rm -f \"$fifo\"" EXIT
+        fd=""
+        if mkfifo "$fifo" 2>/dev/null && exec {fd}<>"$fifo" 2>/dev/null; then
+            use_fifo=1
+        else
+            use_fifo=0
+        fi
+        wait_tick() {
+            if [ "$use_fifo" -eq 1 ]; then
+                read -r -t "$1" -u "$fd" || true
+            else
+                sleep "$1"
             fi
+        }
+
+        # 阶段 1: 最长等待 2.5s 确认桌面确实进入锁屏；若未配置锁屏器（例如裸 niri），立即还原音量绝不卡死静音
+        locked=0
+        for _ in 1 2 3 4 5; do
+            if "$self_cmd" _is-locked; then
+                locked=1
+                break
+            fi
+            wait_tick 0.5
+        done
+        if [ "$locked" -eq 0 ]; then
+            "$self_cmd" restore-audio-only 2>/dev/null || true
+            rm -f "$pid_file"
+            exit 0
+        fi
+
+        # 阶段 2: 等待解锁事件并自动恢复物理声卡原本状态
+        if "$self_cmd" _gnome-locked && command -v dbus-monitor >/dev/null 2>&1; then
+            mon_cmd=(dbus-monitor)
+            command -v stdbuf >/dev/null 2>&1 && mon_cmd=(stdbuf -oL -eL dbus-monitor)
             "${mon_cmd[@]}" --session "interface='\''org.gnome.ScreenSaver'\'',member='\''ActiveChanged'\''" </dev/null 2>/dev/null | \
             while IFS= read -r line; do
                 if [[ "$line" =~ boolean[[:space:]]+false ]]; then
-                    "$restore_audio_cmd" restore-audio-only 2>/dev/null || true
-                    rm -f "$pid_file"
+                    "$self_cmd" restore-audio-only 2>/dev/null || true
                     break
                 fi
             done
         else
-            "$restore_audio_cmd" restore-audio-only 2>/dev/null || true
+            while "$self_cmd" _is-locked; do
+                wait_tick 1
+            done
+            "$self_cmd" restore-audio-only 2>/dev/null || true
         fi
         rm -f "$pid_file"
     '
-    local self_path
-    self_path="$(readlink -f "$0")"
+    local fifo_path="${RUNTIME_DIR}/unlock.fifo.$$"
     if command -v systemd-run >/dev/null 2>&1; then
         local scope_unit="sunshine-unlock-watcher-$$"
         echo "$scope_unit" > "${UNLOCK_WATCHER_PID_FILE}.unit"
         systemd-run --user --scope --unit="$scope_unit" --property=KillMode=control-group \
-            bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" </dev/null >/dev/null 2>&1 &
+            bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" "$fifo_path" </dev/null >/dev/null 2>&1 &
         echo $! > "$UNLOCK_WATCHER_PID_FILE"
     else
-        setsid bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" </dev/null >/dev/null 2>&1 &
+        setsid bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" "$fifo_path" </dev/null >/dev/null 2>&1 &
         echo $! > "$UNLOCK_WATCHER_PID_FILE"
     fi
-}
-
-ensure_media_app_configs() {
-    # 1. 确保 wiliwili 开启底层 mpv.sock 支持（用于原生无损暂停，0 内存常驻）
-    local wili_base="${HOME}/.var/app/cn.xfangfang.wiliwili"
-    if [ -d "$wili_base" ]; then
-        local wili_cfg="${wili_base}/config/wiliwili"
-        local mpv_conf="${wili_cfg}/mpv.conf"
-        mkdir -p "$wili_cfg"
-        if [ ! -f "$mpv_conf" ] || ! grep -q "input-ipc-server" "$mpv_conf" 2>/dev/null; then
-            echo "input-ipc-server=~~/mpv.sock" >> "$mpv_conf" 2>/dev/null || true
-        fi
-    fi
-
-    # 2. 确保 Firefox 开启 MPRIS 媒体键支持（写入 user.js 持久化，覆盖 Flatpak 与原生配置）
-    local ff_dirs=(
-        "${HOME}/.var/app/org.mozilla.firefox/config/mozilla/firefox"
-        "${HOME}/.mozilla/firefox"
-    )
-    for ff_base in "${ff_dirs[@]}"; do
-        if [ -d "$ff_base" ]; then
-            for p in "$ff_base"/*.default*; do
-                if [ -d "$p" ]; then
-                    local ujs="${p}/user.js"
-                    if [ ! -f "$ujs" ] || ! grep -q "media.hardwaremediakeys.enabled" "$ujs" 2>/dev/null; then
-                        cat << 'EOF' >> "$ujs" 2>/dev/null || true
-user_pref("media.hardwaremediakeys.enabled", true);
-user_pref("media.mpris.enabled", true);
-EOF
-                    fi
-                fi
-            done
-        fi
-    done
-}
-
-pause_all_media_players() {
-    # 0. 若系统装有 playerctl，快速发送全局暂停
-    if command -v playerctl >/dev/null 2>&1; then
-        playerctl pause -a >/dev/null 2>&1 || true
-    fi
-
-    # 1. 优先通过原生 mpv IPC Socket 暂停 wiliwili 与 mpv（0 常驻内存开销，原生时钟暂停，绝不快进丢帧、绝不弹幕雪崩）
-    local mpv_socks=(
-        "${HOME}/.var/app/cn.xfangfang.wiliwili/config/wiliwili/mpv.sock"
-        "${XDG_RUNTIME_DIR:-/tmp}/mpv.sock"
-        "/tmp/mpv.sock"
-    )
-    for sock in "${mpv_socks[@]}"; do
-        if [ -S "$sock" ]; then
-            python3 -c '
-import socket, sys
-try:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(0.5)
-    s.connect(sys.argv[1])
-    s.sendall(b"{\"command\": [\"set_property\", \"pause\", true]}\n")
-    s.close()
-except Exception:
-    pass
-' "$sock" 2>/dev/null || true
-        fi
-    done
-
-    # 2. 通过 D-Bus MPRIS 接口同步暂停所有主流媒体应用（Firefox、Chrome、VLC、Spotify、网易云等）
-    local dests=()
-    if command -v dbus-send >/dev/null 2>&1; then
-        while IFS= read -r line; do
-            [ -n "$line" ] && dests+=("$line")
-        done < <(dbus-send --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
-            /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null \
-            | grep -Eo 'org\.mpris\.MediaPlayer2\.[^"]+' || true)
-    fi
-    if command -v busctl >/dev/null 2>&1; then
-        while IFS= read -r line; do
-            if [ -n "$line" ]; then
-                local found=false
-                for d in "${dests[@]}"; do
-                    if [ "$d" = "$line" ]; then found=true; break; fi
-                done
-                [ "$found" = false ] && dests+=("$line")
-            fi
-        done < <(busctl --user list 2>/dev/null | awk '$1 ~ /^org\.mpris\.MediaPlayer2\./ {print $1}' || true)
-    fi
-
-    for d in "${dests[@]}"; do
-        # 优先发送 Pause（MPRIS 标准幂等指令，已暂停时静默无害）
-        if ! dbus-send --session --dest="$d" --type=method_call --reply-timeout=600 --print-reply \
-            /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Pause >/dev/null 2>&1; then
-            # 仅当应用缺少 Pause 方法且当前明确处于 Playing 状态时，才尝试 PlayPause 兜底切换
-            local status=""
-            status=$(dbus-send --session --dest="$d" --type=method_call --reply-timeout=600 --print-reply \
-                /org/mpris/MediaPlayer2 org.freedesktop.DBus.Properties.Get string:'org.mpris.MediaPlayer2.Player' string:'PlaybackStatus' 2>/dev/null || true)
-            if echo "$status" | grep -qi 'string[[:space:]]\+"Playing"'; then
-                dbus-send --session --dest="$d" --type=method_call --reply-timeout=600 --print-reply \
-                    /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.PlayPause >/dev/null 2>&1 || true
-            fi
-        fi
-    done
 }
 
 start_idle_inhibitor() {
-    stop_idle_inhibitor
+    stop_pid_file "$INHIBIT_PID_FILE"
     mkdir -p "$RUNTIME_DIR"
     if command -v systemd-inhibit >/dev/null 2>&1; then
         setsid systemd-inhibit --what=idle:sleep --who="Sunshine" --why="Streaming in privacy mode" --mode=block sleep infinity </dev/null >/dev/null 2>&1 &
@@ -315,16 +268,11 @@ start_idle_inhibitor() {
     fi
 }
 
-stop_idle_inhibitor() {
-    stop_pid_file "$INHIBIT_PID_FILE"
-}
-
 start_brightness_guardian() {
-    stop_brightness_guardian
+    stop_pid_file "$GUARDIAN_PID_FILE"
     mkdir -p "$RUNTIME_DIR"
     local interval
     interval=$(read_guard_interval)
-    # 启动后台守护循环（使用 Bash 内置 read + FIFO 零 fork 等待，关闭继承 stdio 避免 Sunshine/调用方挂起）
     setsid bash -c '
         backlight_dir="$1"
         interval="$2"
@@ -337,16 +285,10 @@ start_brightness_guardian() {
             use_fifo=0
         fi
         while true; do
-            cur_b=0
-            cur_p=0
             read -r cur_b < "${backlight_dir}/brightness" 2>/dev/null || cur_b=0
             read -r cur_p < "${backlight_dir}/bl_power" 2>/dev/null || cur_p=0
-            if [ "${cur_b:-0}" -ne 0 ]; then
-                echo 0 > "${backlight_dir}/brightness" 2>/dev/null || true
-            fi
-            if [ "${cur_p:-0}" -ne 4 ]; then
-                echo 4 > "${backlight_dir}/bl_power" 2>/dev/null || true
-            fi
+            [ "${cur_b:-0}" -ne 0 ] && echo 0 > "${backlight_dir}/brightness" 2>/dev/null || true
+            [ "${cur_p:-0}" -ne 4 ] && echo 4 > "${backlight_dir}/bl_power" 2>/dev/null || true
             if [ "$use_fifo" -eq 1 ]; then
                 read -r -t "$interval" -u "$fd" || true
             else
@@ -357,76 +299,108 @@ start_brightness_guardian() {
     echo $! > "$GUARDIAN_PID_FILE"
 }
 
-stop_brightness_guardian() {
-    stop_pid_file "$GUARDIAN_PID_FILE"
-}
-
-notify_screen() {
-    local title="$1"
-    local message="$2"
-    local urgency="${3:-normal}"
-    local icon="${4:-display-symbolic}"
-    echo "[$title] $message"
-    if command -v notify-send >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
-        notify-send -u "$urgency" -i "$icon" "$title" "$message" 2>/dev/null || true
-    fi
-}
-
-is_sunshine_running() {
-    local svc="app-dev.lizardbyte.app.Sunshine.service"
-    if systemctl --user list-unit-files sunshine.service &>/dev/null; then
-        svc="sunshine.service"
-    fi
-    if systemctl --user is-active --quiet "$svc" 2>/dev/null; then
-        return 0
-    fi
-    if pgrep -u "$UID" -x "sunshine" >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
-}
-
 is_stream_active() {
-    # 1. 若当前环境携带 Sunshine 串流环境变量，说明由 Moonlight 连接事件 (prep-cmd) 直接触发
     if [ -n "${SUNSHINE_CLIENT_NAME:-}" ] || [ -n "${SUNSHINE_CLIENT_ID:-}" ] || [ -n "${SUNSHINE_APP_ID:-}" ]; then
         return 0
     fi
-
-    # 2. 检查 Sunshine 基础服务是否处于运行状态
-    if ! is_sunshine_running; then
+    local svc="app-dev.lizardbyte.app.Sunshine.service"
+    systemctl --user list-unit-files sunshine.service &>/dev/null && svc="sunshine.service"
+    if ! systemctl --user is-active --quiet "$svc" 2>/dev/null && ! pgrep -u "$UID" -x "sunshine" >/dev/null 2>&1; then
         return 1
     fi
-
-    # 3. 检查当前会话日志中最新的连接事件，确认是否有活跃的手机/客户端串流会话
     local log_file="${STATE_DIR}/sunshine.log"
     if [ -f "$log_file" ]; then
-        local last_event=""
-        last_event=$(grep -E "(CLIENT CONNECTED|CLIENT DISCONNECTED)" "$log_file" 2>/dev/null | tail -n 1)
-        if [[ "$last_event" == *"CLIENT CONNECTED"* ]]; then
-            return 0
-        fi
+        local last_event
+        last_event=$(grep -E "(CLIENT CONNECTED|CLIENT DISCONNECTED)" "$log_file" 2>/dev/null | tail -n 1 || true)
+        [[ "$last_event" == *"CLIENT CONNECTED"* ]] && return 0
     fi
-
     return 1
 }
 
-lock_desktop_session() {
-    # 1. 优先向 GNOME ScreenSaver 发送同步 D-Bus 锁屏调用（跨 systemd user service 最可靠，且无需任何 Polkit 提权）
-    if command -v dbus-send >/dev/null 2>&1; then
-        if dbus-send --session --dest=org.gnome.ScreenSaver --type=method_call --print-reply \
-            /org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock >/dev/null 2>&1; then
-            return 0
-        fi
+restore_backlight_only() {
+    [ -n "${BACKLIGHT_DIR:-}" ] && [ -d "$BACKLIGHT_DIR" ] || return 0
+    local max_b=800 target_b=""
+    read -r max_b < "${BACKLIGHT_DIR}/max_brightness" 2>/dev/null || max_b=800
+    [ -f "$STATE_FILE" ] && { read -r target_b < "$STATE_FILE" 2>/dev/null || true; rm -f "$STATE_FILE"; }
+    if [ -z "$target_b" ] || ! [[ "$target_b" =~ ^[0-9]+$ ]] || [ "$target_b" -le 0 ]; then
+        target_b=$(( max_b / 2 ))
     fi
-    # 2. 兜底：仅锁定当前用户自己的图形会话（使用单数 lock-session <sid>，严禁使用复数 lock-sessions 触发全局 Polkit 管理员密码弹窗）
-    if command -v loginctl >/dev/null 2>&1; then
-        local sid=""
-        sid=$(loginctl show-user "$UID" -p Display --value 2>/dev/null | awk '{print $1}' || true)
-        if [ -n "$sid" ]; then
-            loginctl lock-session "$sid" 2>/dev/null || true
-        else
-            loginctl lock-session 2>/dev/null || true
+    echo 0 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
+    echo "$target_b" > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
+}
+
+turn_off_screen() {
+    local force="${1:-false}"
+    if [ "$force" != "true" ] && ! is_stream_active; then
+        notify_screen "Sunshine 防窥提示" "当前未处于串流连接状态，已阻止熄屏以防误触黑屏。" "critical" "dialog-warning"
+        return 1
+    fi
+    stop_pid_file "$UNLOCK_WATCHER_PID_FILE"
+    if [ ! -w "${BACKLIGHT_DIR}/brightness" ]; then
+        notify_screen "Sunshine 防窥错误" "背光节点缺少写权限，请确认 udev 规则已启用"
+        return 1
+    fi
+    local cur_b=0
+    read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+    mkdir -p "$STATE_DIR"
+    [ "${cur_b:-0}" -gt 0 ] && echo "$cur_b" > "$STATE_FILE"
+
+    mute_physical_audio
+    echo 4 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
+    echo 0 > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
+    start_idle_inhibitor
+    start_brightness_guardian
+    notify_screen "Sunshine 防窥模式" "物理屏幕已熄灭且扬声器已静音"
+}
+
+turn_on_screen() {
+    local lock_mode="${1:-auto}"
+    local cur_b=0 cur_p=0 had_privacy=false
+    if [ -f "$GUARDIAN_PID_FILE" ] || [ -f "$INHIBIT_PID_FILE" ]; then
+        had_privacy=true
+    fi
+    stop_pid_file "$GUARDIAN_PID_FILE"
+    stop_pid_file "$INHIBIT_PID_FILE"
+
+    if [ -n "${BACKLIGHT_DIR:-}" ] && [ -d "$BACKLIGHT_DIR" ]; then
+        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ] || [ "$had_privacy" = true ]; then
+            restore_backlight_only
         fi
+    else
+        rm -f "$STATE_FILE"
+    fi
+
+    if [ "$lock_mode" = "always" ] || { [ "$lock_mode" = "auto" ] && { [ "$had_privacy" = true ] || [ "${cur_b:-1}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ]; }; }; then
+        pause_all_media_players
+        mute_physical_audio
+        lock_desktop_session
+        start_unlock_watcher
+        notify_screen "Sunshine 防窥模式" "已退出串流、恢复亮度并锁定桌面"
+    else
+        stop_pid_file "$UNLOCK_WATCHER_PID_FILE"
+        restore_physical_audio
+        [ "$had_privacy" = true ] && notify_screen "Sunshine 防窥模式" "物理屏幕与声音已恢复正常"
+    fi
+}
+
+cleanup_on_exit() {
+    stop_pid_file "$GUARDIAN_PID_FILE"
+    stop_pid_file "$INHIBIT_PID_FILE"
+    if [ -n "${BACKLIGHT_DIR:-}" ] && [ -d "$BACKLIGHT_DIR" ]; then
+        local cur_b=0 cur_p=0
+        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ]; then
+            restore_backlight_only
+        fi
+    else
+        rm -f "$STATE_FILE"
+    fi
+    if ! is_session_locked; then
+        stop_pid_file "$UNLOCK_WATCHER_PID_FILE"
+        restore_physical_audio
     fi
 }
 
@@ -441,242 +415,70 @@ for arg in "${@:2}"; do
     esac
 done
 
-# 动态探测活跃的背光控制设备
-BACKLIGHT_DIR=""
-if [ -d "/sys/class/backlight/nvidia_wmi_ec_backlight" ]; then
-    BACKLIGHT_DIR="/sys/class/backlight/nvidia_wmi_ec_backlight"
-else
-    for dev in /sys/class/backlight/*; do
-        if [ -d "$dev" ]; then
-            BACKLIGHT_DIR="$dev"
-            break
-        fi
-    done
-fi
-
-if [ -z "$BACKLIGHT_DIR" ] || [ ! -d "$BACKLIGHT_DIR" ]; then
-    stop_brightness_guardian
-    stop_idle_inhibitor
-    [ -f "$KEYS_LOCK_FILE" ] && unlock_brightness_keys
-    rm -f "$STATE_FILE" "$AMBIENT_STATE_FILE"
-    if [ "$action" != "on" ] && [ "$action" != "restore" ]; then
-        rm -f "$AUDIO_STATE_FILE"
-        echo "⚠️ 未在系统上找到可用的背光控制设备 (/sys/class/backlight)" >&2
-        notify_screen "Sunshine 防窥错误" "未在系统上找到可用的背光控制设备 (/sys/class/backlight)"
-        exit 1
-    fi
-    if [ "$lock_mode" = "always" ]; then
-        pause_all_media_players
-        mute_physical_audio
-        lock_desktop_session
-        sleep 0.2
-        start_unlock_watcher
-    else
-        stop_unlock_watcher
+case "$action" in
+    "restore-audio-only")
         restore_physical_audio
-    fi
-    exit 0
-fi
+        exit 0
+        ;;
+    "_is-locked")
+        is_session_locked
+        exit $?
+        ;;
+    "_gnome-locked")
+        is_gnome_screensaver_active
+        exit $?
+        ;;
+esac
 
-get_max_brightness() {
-    local val=800
-    read -r val < "${BACKLIGHT_DIR}/max_brightness" 2>/dev/null || val=800
-    echo "${val:-800}"
-}
-
-get_current_brightness() {
-    local val=0
-    read -r val < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || val=0
-    echo "${val:-0}"
-}
-
-get_bl_power() {
-    local val=0
-    read -r val < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || val=0
-    echo "${val:-0}"
-}
-
-turn_off_screen() {
-    local force="${1:-false}"
-    # 安全门禁：只有在手机处于连接串流状态时才允许熄屏，防止误触黑屏锁死
-    if [ "$force" != "true" ] && ! is_stream_active; then
-        notify_screen "Sunshine 防窥提示" "⚠️ 当前未处于手机连接串流状态，已阻止熄屏以防止误触黑屏锁死。" "critical" "dialog-warning"
-        return 1
-    fi
-
-    # 停止此前可能残留的解锁监听器
-    stop_unlock_watcher
-
-    # 自动确保 wiliwili (mpv.sock) 与 Firefox (user.js) 媒体配置就绪
-    ensure_media_app_configs
-
-    local cur_b
-    cur_b=$(get_current_brightness)
-
-    if [ ! -w "${BACKLIGHT_DIR}/brightness" ]; then
-        notify_screen "Sunshine 防窥错误" "背光节点缺少写权限，请确认 udev 规则已生效"
-        echo "❌ 权限不足: 无法写入 ${BACKLIGHT_DIR}/brightness" >&2
-        return 1
-    fi
-
-    # 仅在当前亮度大于 0 时记录，避免重复熄屏覆盖掉真实初始亮度
-    mkdir -p "$STATE_DIR"
-    if [ "$cur_b" -gt 0 ]; then
-        echo "$cur_b" > "$STATE_FILE"
-    fi
-
-    # 1. 屏蔽 GNOME 亮度调节组合键 (Fn+亮度加/减) 与自动调光，从源头杜绝按键闪屏
-    lock_brightness_keys
-
-    # 2. 静音电脑物理扬声器（保留 Sunshine 虚拟声卡正常向手机推流，防止断连瞬间物理喇叭外放社死）
-    mute_physical_audio
-
-    # 3. 切断物理背光与亮度
-    echo 4 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
-    echo 0 > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
-
-    # 4. 抑制 GNOME 自动熄屏与系统休眠，保障串流满血不掉线
-    start_idle_inhibitor
-
-    # 5. 启动背光兜底守护进程（防御插拔电源等底层事件点亮屏幕）
-    start_brightness_guardian
-
-    notify_screen "Sunshine 防窥模式" "电脑物理屏幕已熄灭且物理扬声器已静音（黑屏防窥生效）"
-}
-
-turn_on_screen() {
-    # lock_mode 取值:
-    # - "auto"   (默认): 仅当确实处于防窥熄屏状态恢复时才锁屏；若屏幕本就正常亮着则静默无操作返回（保护 ExecStopPost 不误锁本地桌面）
-    # - "always" (--lock): 串流结束 (apps.json undo) 显式调用，无论此前是否熄屏均锁定桌面
-    # - "never"  (--no-lock): 串流途中手动 toggle 恢复亮屏，只开背光不锁屏
-    local lock_mode="${1:-auto}"
-    local cur_b cur_p had_lock=false
-    cur_b=$(get_current_brightness)
-    cur_p=$(get_bl_power)
-
-    # 同样确保媒体应用配置就绪（覆盖仅使用“正常亮屏”入口串流的场景）
-    ensure_media_app_configs
-
-    if [ -f "$GUARDIAN_PID_FILE" ] || [ -f "$INHIBIT_PID_FILE" ] || [ -f "$KEYS_LOCK_FILE" ]; then
-        had_lock=true
-    fi
-
-    # 先终止背光守护、释放空闲抑制锁并恢复亮度快捷键
-    stop_brightness_guardian
-    stop_idle_inhibitor
-    if [ "$had_lock" = true ]; then
-        unlock_brightness_keys
-    fi
-
-    # 若当前屏幕已处于点亮状态（供电正常且亮度>0）且此前无防窥锁：
-    # - 默认 (auto, 如 ExecStopPost / stop / restart 调用) 直接静默返回，绝不误锁本地正在使用的桌面！
-    # - 仅当 apps.json undo 显式传入 --lock (always) 时，才在退出正常亮屏串流后暂停媒体、静音锁屏并在解锁时自动恢复声卡。
-    if [ "$cur_b" -gt 0 ] && [ "$cur_p" -eq 0 ] && [ "$had_lock" = false ]; then
-        rm -f "$STATE_FILE" "$AMBIENT_STATE_FILE"
-        if [ "$lock_mode" = "always" ]; then
-            pause_all_media_players
-            mute_physical_audio
-            lock_desktop_session
-            sleep 0.2
-            start_unlock_watcher
-        else
-            stop_unlock_watcher
-            restore_physical_audio
-        fi
-        return 0
-    fi
-
-    # 确保即使在异常重启丢失 keys.locked 的黑屏急救场景下，也强制重置还原一次亮度快捷键
-    if [ "$had_lock" = false ]; then
-        unlock_brightness_keys
-    fi
-
-    if [ ! -w "${BACKLIGHT_DIR}/brightness" ]; then
-        notify_screen "Sunshine 防窥错误" "背光节点缺少写权限，请确认 udev 规则已生效"
-        echo "❌ 权限不足: 无法写入 ${BACKLIGHT_DIR}/brightness" >&2
-        return 1
-    fi
-
-    local max_b target_b=0
-    max_b=$(get_max_brightness)
-
-    # 优先恢复进入防窥前记录的实际亮度，并在恢复后清理状态文件
-    if [ -f "$STATE_FILE" ]; then
-        read -r target_b < "$STATE_FILE" 2>/dev/null || target_b=0
-        rm -f "$STATE_FILE" "$AMBIENT_STATE_FILE"
-    fi
-
-    # 若未记录或数值无效，默认恢复为当前亮度（若 >0）或 50% 最大亮度
-    if [ -z "$target_b" ] || [ "$target_b" -le 0 ]; then
-        if [ "$cur_b" -gt 0 ]; then
-            target_b="$cur_b"
-        else
-            target_b=$(( max_b / 2 ))
-        fi
-    fi
-
-    # 先在静音状态下暂停所有媒体播放、确保物理喇叭持续静音并拉下 GNOME 锁屏帷幕（等待 200ms 待锁屏渲染就绪且音频缓冲排空）
-    # 随后启动后台解锁监听器：一旦用户在电脑前输入密码解锁，0ms 自动恢复物理声卡原本音量
-    if [ "$lock_mode" = "auto" ] || [ "$lock_mode" = "always" ]; then
-        pause_all_media_players
-        mute_physical_audio
-        lock_desktop_session
-        sleep 0.2
-        start_unlock_watcher
-    else
-        stop_unlock_watcher
-        # 串流途中手动 toggle 切回正常亮屏：还原进入防窥前的物理声卡静音状态
-        restore_physical_audio
-    fi
-
-    echo 0 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
-    echo "$target_b" > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
-
-    if [ "$lock_mode" = "auto" ] || [ "$lock_mode" = "always" ]; then
-        notify_screen "Sunshine 防窥模式" "电脑物理屏幕已恢复正常亮度并已锁定桌面"
-    else
-        notify_screen "Sunshine 防窥模式" "电脑物理屏幕已恢复正常亮度与快捷键"
-    fi
-}
+BACKLIGHT_DIR=$(detect_backlight_dir || true)
 
 case "$action" in
-    "off"|"black")
-        turn_off_screen "$force_flag"
+    "cleanup")
+        cleanup_on_exit
         ;;
-    "force-off")
-        turn_off_screen "true"
+    "off"|"black"|"force-off")
+        [ "$action" = "force-off" ] && force_flag="true"
+        if [ -z "$BACKLIGHT_DIR" ]; then
+            notify_screen "Sunshine 防窥错误" "未找到背光控制设备 (/sys/class/backlight)" "critical"
+            exit 1
+        fi
+        turn_off_screen "$force_flag"
         ;;
     "on"|"restore")
         turn_on_screen "$lock_mode"
         ;;
-    "restore-audio-only")
-        restore_physical_audio
-        ;;
     "toggle")
-        cur_b=$(get_current_brightness)
-        cur_p=$(get_bl_power)
-        if [ "$cur_b" -eq 0 ] || [ "$cur_p" -ne 0 ]; then
-            # 串流中手动通过快捷方式切换亮屏，不强制锁屏以免打断当前操作
+        if [ -z "$BACKLIGHT_DIR" ]; then
+            notify_screen "Sunshine 防窥错误" "未找到背光控制设备 (/sys/class/backlight)" "critical"
+            exit 1
+        fi
+        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ]; then
             turn_on_screen "never"
         else
             turn_off_screen "$force_flag"
         fi
         ;;
     "status")
-        cur_b=$(get_current_brightness)
-        cur_p=$(get_bl_power)
-        max_b=$(get_max_brightness)
+        if [ -z "$BACKLIGHT_DIR" ]; then
+            echo "背光设备: 未检测到 (/sys/class/backlight)"
+            exit 0
+        fi
+        read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
+        read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+        read -r max_b < "${BACKLIGHT_DIR}/max_brightness" 2>/dev/null || max_b=800
         echo "背光设备: ${BACKLIGHT_DIR}"
         echo "当前亮度: ${cur_b} / ${max_b}"
         echo "供电状态: ${cur_p} (0=正常供电, 4=切断供电)"
-        if [ "$cur_b" -eq 0 ] || [ "$cur_p" -ne 0 ]; then
+        if [ "${cur_b:-0}" -eq 0 ] || [ "${cur_p:-0}" -ne 0 ]; then
             echo "当前显示: 纯黑熄屏中"
         else
             echo "当前显示: 正常亮屏中"
         fi
         ;;
     *)
-        echo "用法: $0 {off|force-off|on|toggle|status} [--force|-f] [--lock|--no-lock]"
+        echo "用法: $0 {off|force-off|on|toggle|status|cleanup|restore-audio-only} [--force|-f] [--lock|--no-lock]" >&2
         exit 1
         ;;
 esac

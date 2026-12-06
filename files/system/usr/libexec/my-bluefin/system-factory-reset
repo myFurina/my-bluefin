@@ -44,6 +44,19 @@ log_error() {
 }
 
 # ------------------------------------------------------------------------------
+# 辅助：兼容 GNOME 与 niri 的安全注销当前会话
+# ------------------------------------------------------------------------------
+logout_desktop_session() {
+    if [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1; then
+        niri msg action quit --skip-confirmation 2>/dev/null || niri msg action quit 2>/dev/null || true
+    elif command -v gnome-session-quit >/dev/null 2>&1; then
+        gnome-session-quit --logout --no-prompt 2>/dev/null || true
+    elif [ -n "${XDG_SESSION_ID:-}" ] && command -v loginctl >/dev/null 2>&1; then
+        loginctl terminate-session "$XDG_SESSION_ID" 2>/dev/null || true
+    fi
+}
+
+# ------------------------------------------------------------------------------
 # 动作 1：重置输入法环境 (Fcitx5 / 雾凇拼音)
 # ------------------------------------------------------------------------------
 do_reset_fcitx5() {
@@ -144,7 +157,7 @@ mode_light_repair() {
             "建议：注销当前桌面或重启计算机，即可享受焕然一新的出厂体验。"
         
         if gum confirm "是否现在注销当前桌面会话以使更改全面生效？"; then
-            gnome-session-quit --logout --no-prompt 2>/dev/null || true
+            logout_desktop_session
         fi
     else
         echo "=================================================================="
@@ -211,7 +224,7 @@ mode_nuclear_reset() {
     log_info "重登录后如需恢复个人配置，请运行: chezmoi init --apply https://github.com/myFurina/dotfiles.git"
     log_info "系统正在自动退出当前图形会话以重新加载出厂用户环境..."
     sleep 2
-    gnome-session-quit --logout --no-prompt 2>/dev/null || true
+    logout_desktop_session
 }
 
 # ------------------------------------------------------------------------------
