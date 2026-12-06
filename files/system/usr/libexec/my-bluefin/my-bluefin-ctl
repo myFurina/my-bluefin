@@ -16,8 +16,11 @@ from urllib.parse import urlparse
 
 CONFIG_PATH = Path("/etc/my-bluefin/config.env")
 DEFAULT_CONFIG_PATH = Path("/usr/share/my-bluefin/config.env.default")
+_CTL_PARENTS = Path(__file__).resolve().parents
 REPO_DEFAULT_CONFIG_PATH = (
-    Path(__file__).resolve().parents[4] / "usr/share/my-bluefin/config.env.default"
+    _CTL_PARENTS[2] / "share/my-bluefin/config.env.default"
+    if len(_CTL_PARENTS) > 2
+    else DEFAULT_CONFIG_PATH
 )
 STATE_INITIALIZED = Path("/var/lib/my-bluefin/initialized")
 TEMPLATE_DIR = Path("/usr/share/my-bluefin/templates")
@@ -63,6 +66,7 @@ ALL_KEYS = (
     "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR",
     "DUALBOOT_GRUB_ENABLE",
     "DUALBOOT_GRUB_TIMEOUT",
+    "DUALBOOT_GRUB_DEFAULT",
     "TAILSCALE_SYSTRAY_ENABLE",
     "FCITX5_ENABLE",
 )
@@ -83,6 +87,7 @@ DEFAULT_CONFIG = {
     "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": "auto",
     "DUALBOOT_GRUB_ENABLE": "auto",
     "DUALBOOT_GRUB_TIMEOUT": "10",
+    "DUALBOOT_GRUB_DEFAULT": "linux",
     "TAILSCALE_SYSTRAY_ENABLE": "true",
     "FCITX5_ENABLE": "true",
 }
@@ -126,6 +131,7 @@ CONFIG_SECTIONS = (
         (
             ("DUALBOOT_GRUB_ENABLE", "Windows 双系统 GRUB 菜单同步模式 (auto/true/false)"),
             ("DUALBOOT_GRUB_TIMEOUT", "双系统 GRUB 菜单超时秒数 (0-60)"),
+            ("DUALBOOT_GRUB_DEFAULT", "GRUB 默认启动系统 (linux/windows)"),
         ),
     ),
     (
@@ -215,6 +221,12 @@ def validate_value(key: str, raw: str) -> str:
         if not (0 <= secs <= 60):
             raise ValueError(f"{key} must be between 0 and 60")
         return str(secs)
+
+    if key == "DUALBOOT_GRUB_DEFAULT":
+        low = value.lower()
+        if low not in {"linux", "windows"}:
+            raise ValueError(f"{key} must be linux or windows")
+        return low
 
     raise ValueError(f"Unhandled key: {key}")
 
@@ -651,6 +663,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
         except OSError:
             pass
 
+    efi_current, efi_entries = read_efi_boot_state()
+
     user_info: dict[str, object] = {}
     if os.geteuid() != 0:
         ts_connected = False
@@ -686,10 +700,109 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "grub_user_cfg_installed": grub_installed,
             "virtual_display_edid": read_edid_firmware_param(),
             "virtual_display_detected": detect_virtual_display_connector(cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"]),
+            "efi_boot_current": efi_current,
+            "efi_boot_entries": efi_entries,
         },
         "user": user_info,
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def parse_efibootmgr_output(text: str) -> tuple[str, list[dict[str, object]]]:
+    """Parse efibootmgr output into (boot_current, ordered_entries)."""
+    boot_current = ""
+    order_ids: list[str] = []
+    entries_by_id: dict[str, dict[str, object]] = {}
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("BootCurrent:"):
+            m = re.match(r"BootCurrent:\s*([0-9A-Fa-f]{4})", line)
+            if m:
+                boot_current = m.group(1).upper()
+        elif line.startswith("BootOrder:"):
+            raw_ids = line.split(":", 1)[1].strip()
+            order_ids = [item.strip().upper() for item in raw_ids.split(",") if re.fullmatch(r"[0-9A-Fa-f]{4}", item.strip())]
+        else:
+            m = re.match(r"Boot([0-9A-Fa-f]{4})(\*)?\s+(.+)$", line)
+            if m:
+                bid = m.group(1).upper()
+                active = m.group(2) == "*"
+                name = m.group(3).split("\t", 1)[0].strip()
+                entries_by_id[bid] = {"id": bid, "name": name, "active": active}
+
+    ordered: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for bid in order_ids:
+        if bid in entries_by_id and bid not in seen:
+            ordered.append(entries_by_id[bid])
+            seen.add(bid)
+    for bid, entry in entries_by_id.items():
+        if bid not in seen:
+            ordered.append(entry)
+    return boot_current, ordered
+
+
+def read_efi_boot_state() -> tuple[str, list[dict[str, object]]]:
+    """Read live UEFI boot entries from efibootmgr; returns empty state if unavailable."""
+    if not shutil.which("efibootmgr"):
+        return "", []
+    res = run_cmd(["efibootmgr"])
+    if res.returncode != 0:
+        return "", []
+    return parse_efibootmgr_output(res.stdout)
+
+
+def cmd_set_efi_order(args: argparse.Namespace) -> int:
+    """Update persistent UEFI firmware BootOrder via efibootmgr -o (requires root)."""
+    if os.geteuid() != 0:
+        print("错误: set-efi-order 需要 root 权限。", file=sys.stderr)
+        return 1
+    parts = [p.strip().upper() for p in args.order.split(",") if p.strip()]
+    if not parts or any(not re.fullmatch(r"[0-9A-Fa-f]{4}", p) for p in parts):
+        print(f"错误: 无效的 BootOrder 格式: {args.order}", file=sys.stderr)
+        return 1
+    if len(set(parts)) != len(parts):
+        print("错误: BootOrder 中包含重复启动项。", file=sys.stderr)
+        return 1
+    _cur, entries = read_efi_boot_state()
+    known = {str(item["id"]) for item in entries}
+    if not known:
+        print("错误: 当前系统未检测到可管理的 UEFI 启动项。", file=sys.stderr)
+        return 1
+    unknown = [p for p in parts if p not in known]
+    if unknown:
+        print(f"错误: 启动项不存在: {','.join(unknown)}", file=sys.stderr)
+        return 1
+    normalized = ",".join(parts)
+    res = run_cmd(["efibootmgr", "-o", normalized])
+    if res.returncode != 0:
+        print(res.stderr.strip() or res.stdout.strip() or "设置 UEFI 启动顺序失败", file=sys.stderr)
+        return 1
+    print(f"UEFI 启动顺序已更新: {normalized}")
+    return 0
+
+
+def cmd_set_efi_next(args: argparse.Namespace) -> int:
+    """Set one-shot UEFI BootNext via efibootmgr -n (requires root)."""
+    if os.geteuid() != 0:
+        print("错误: set-efi-next 需要 root 权限。", file=sys.stderr)
+        return 1
+    bid = args.boot_id.strip().upper()
+    if not re.fullmatch(r"[0-9A-Fa-f]{4}", bid):
+        print(f"错误: 无效的启动项 ID: {args.boot_id}", file=sys.stderr)
+        return 1
+    _cur, entries = read_efi_boot_state()
+    known = {str(item["id"]) for item in entries}
+    if bid not in known:
+        print(f"错误: UEFI 启动项 Boot{bid} 不存在。", file=sys.stderr)
+        return 1
+    res = run_cmd(["efibootmgr", "-n", bid])
+    if res.returncode != 0:
+        print(res.stderr.strip() or res.stdout.strip() or "设置 BootNext 失败", file=sys.stderr)
+        return 1
+    print(f"已设置下次重启单次引导: Boot{bid}")
     return 0
 
 
@@ -783,6 +896,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("apply-user", help="应用当前用户的 systemd 服务与环境变量")
     sub.add_parser("reset-defaults", help="恢复出厂默认配置（需 root）")
 
+    p_efi_ord = sub.add_parser("set-efi-order", help="修改 UEFI 固件永久启动顺序 BootOrder（需 root）")
+    p_efi_ord.add_argument("order", help="逗号分隔的 4 位十六进制启动项 ID，如 0002,0000")
+
+    p_efi_nxt = sub.add_parser("set-efi-next", help="设置下一次重启单次引导项 BootNext（需 root）")
+    p_efi_nxt.add_argument("boot_id", help="4 位十六进制启动项 ID，如 0000")
+
     p_opt = sub.add_parser("optimize-flathub", help="立即执行 Flathub 节点测速与配置同步")
     p_opt.add_argument("args", nargs=argparse.REMAINDER)
 
@@ -811,6 +930,8 @@ def main(argv: list[str] | None = None) -> int:
         "apply-system": cmd_apply_system,
         "apply-user": cmd_apply_user,
         "reset-defaults": cmd_reset_defaults,
+        "set-efi-order": cmd_set_efi_order,
+        "set-efi-next": cmd_set_efi_next,
         "dotfiles-sync": cmd_dotfiles_sync,
         "dotfiles-backup": cmd_dotfiles_backup,
     }

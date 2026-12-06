@@ -19,8 +19,11 @@ from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 
 CTL_SYSTEM = "/usr/libexec/my-bluefin/my-bluefin-ctl"
+_CENTER_PARENTS = Path(__file__).resolve().parents
 CTL_REPO = str(
-    Path(__file__).resolve().parents[1] / "libexec/my-bluefin/my-bluefin-ctl"
+    _CENTER_PARENTS[1] / "libexec/my-bluefin/my-bluefin-ctl"
+    if len(_CENTER_PARENTS) > 1
+    else Path(CTL_SYSTEM)
 )
 APP_ID = "io.github.myfurina.MyBluefinCenter"
 
@@ -30,14 +33,19 @@ DUALBOOT_LABELS = (
     "强制写入 Windows 引导 (true)",
     "禁用并清理引导项 (false)",
 )
+GRUB_DEFAULT_MODES = ("linux", "windows")
+GRUB_DEFAULT_LABELS = (
+    "Bluefin Linux (默认)",
+    "Windows Boot Manager",
+)
 
 
 def resolve_ctl() -> str:
-    """Resolve installed my-bluefin-ctl path or repo fallback."""
-    if os.path.exists(CTL_SYSTEM):
-        return CTL_SYSTEM
+    """Resolve matching sibling my-bluefin-ctl (repo or installed /usr) with system fallback."""
     if os.path.exists(CTL_REPO):
         return CTL_REPO
+    if os.path.exists(CTL_SYSTEM):
+        return CTL_SYSTEM
     return CTL_SYSTEM
 
 
@@ -75,6 +83,9 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self._busy = False
         self._suppress_dirty = False
         self._state: dict = {}
+        self._efi_entries: list[dict] = []
+        self._efi_current = ""
+        self._efi_rows: list[Gtk.Widget] = []
 
         self.toast_overlay = Adw.ToastOverlay()
         self.set_content(self.toast_overlay)
@@ -138,12 +149,27 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         grp_grub = Adw.PreferencesGroup(title="双系统 GRUB 引导")
         model = Gtk.StringList.new(list(DUALBOOT_LABELS))
         self.cmb_grub = Adw.ComboRow(title="Windows 双系统菜单同步", model=model)
+        self.cmb_grub_default = Adw.ComboRow(
+            title="GRUB 默认启动系统",
+            model=Gtk.StringList.new(list(GRUB_DEFAULT_LABELS)),
+        )
         self.spn_grub_timeout = Adw.SpinRow.new_with_range(0, 60, 1)
         self.spn_grub_timeout.set_title("GRUB 菜单等待超时 (秒)")
         self.spn_grub_timeout.set_subtitle("设为 0 可跳过倒计时立即引导默认系统")
         grp_grub.add(self.cmb_grub)
+        grp_grub.add(self.cmb_grub_default)
         grp_grub.add(self.spn_grub_timeout)
         page.add(grp_grub)
+
+        self.grp_efi = Adw.PreferencesGroup(
+            title="UEFI 固件启动顺序 (BIOS BootOrder)",
+            description="使用 ↑ / ↓ 调整各系统启动优先级并保存，或一键指定下一次重启单次引导。",
+        )
+        self.btn_save_efi_order = Gtk.Button(label="保存启动顺序", valign=Gtk.Align.CENTER)
+        self.btn_save_efi_order.connect("clicked", lambda _b: self._save_efi_order())
+        self.btn_save_efi_order.set_sensitive(False)
+        self.grp_efi.set_header_suffix(self.btn_save_efi_order)
+        page.add(self.grp_efi)
 
         grp_desktop = Adw.PreferencesGroup(title="桌面与输入法 (用户级服务)")
         self.sw_tailscale_tray = Adw.SwitchRow(title="Tailscale 桌面托盘图标")
@@ -242,6 +268,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self._busy = busy
         for w in (self.apply_btn, self.reset_btn, self.refresh_btn):
             w.set_sensitive(not busy)
+        self.btn_save_efi_order.set_sensitive(not busy and bool(self._efi_entries))
         if busy:
             self.spinner.start()
         else:
@@ -281,10 +308,18 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             cfg_txt = "user.cfg 已写入" if sys_info.get("grub_user_cfg_installed") else "未写入 user.cfg"
             self.cmb_grub.set_subtitle(f"{efi_txt} · {cfg_txt}")
 
+            grub_def = cfg.get("DUALBOOT_GRUB_DEFAULT", "linux")
+            def_idx = GRUB_DEFAULT_MODES.index(grub_def) if grub_def in GRUB_DEFAULT_MODES else 0
+            self.cmb_grub_default.set_selected(def_idx)
+
             try:
                 self.spn_grub_timeout.set_value(float(cfg.get("DUALBOOT_GRUB_TIMEOUT", "10")))
             except ValueError:
                 self.spn_grub_timeout.set_value(10)
+
+            self._efi_current = str(sys_info.get("efi_boot_current", ""))
+            self._efi_entries = [dict(e) for e in sys_info.get("efi_boot_entries", [])]
+            self._rebuild_efi_rows()
 
             self.sw_tailscale_tray.set_active(cfg.get("TAILSCALE_SYSTRAY_ENABLE") == "true")
             self.sw_tailscale_tray.set_subtitle(
@@ -321,9 +356,79 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         finally:
             self._suppress_dirty = False
 
+    def _rebuild_efi_rows(self) -> None:
+        for row in self._efi_rows:
+            self.grp_efi.remove(row)
+        self._efi_rows.clear()
+
+        if not self._efi_entries:
+            self.btn_save_efi_order.set_sensitive(False)
+            empty_row = Adw.ActionRow(
+                title="未检测到 UEFI 固件启动项",
+                subtitle="当前可能运行在沙盒、非 UEFI 环境或无 efivars 权限；真机重启后可在此直接调序。",
+            )
+            self.grp_efi.add(empty_row)
+            self._efi_rows.append(empty_row)
+            return
+
+        self.btn_save_efi_order.set_sensitive(not self._busy)
+        total = len(self._efi_entries)
+        for idx, entry in enumerate(self._efi_entries):
+            bid = str(entry.get("id", ""))
+            name = str(entry.get("name", "未知启动项"))
+            active = bool(entry.get("active", True))
+            sub_parts = [f"Boot{bid}"]
+            if bid == self._efi_current:
+                sub_parts.append("当前启动项")
+            if not active:
+                sub_parts.append("固件中已禁用")
+
+            row = Adw.ActionRow(title=f"{idx + 1}. {name}", subtitle=" · ".join(sub_parts))
+            box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+
+            btn_up = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="上移优先级")
+            btn_up.set_sensitive(idx > 0)
+            btn_up.connect("clicked", lambda _b, i=idx: self._move_efi_entry(i, -1))
+
+            btn_dn = Gtk.Button(icon_name="go-down-symbolic", tooltip_text="下移优先级")
+            btn_dn.set_sensitive(idx < total - 1)
+            btn_dn.connect("clicked", lambda _b, i=idx: self._move_efi_entry(i, 1))
+
+            btn_nxt = Gtk.Button(label="下次启动")
+            btn_nxt.connect(
+                "clicked",
+                lambda _b, b_id=bid: self.run_privileged_action(
+                    ["set-efi-next", b_id], f"已设置下次重启引导 Boot{b_id}"
+                ),
+            )
+
+            for btn in (btn_up, btn_dn, btn_nxt):
+                box.append(btn)
+            row.add_suffix(box)
+            self.grp_efi.add(row)
+            self._efi_rows.append(row)
+
+    def _move_efi_entry(self, idx: int, delta: int) -> None:
+        new_idx = idx + delta
+        if not (0 <= idx < len(self._efi_entries) and 0 <= new_idx < len(self._efi_entries)):
+            return
+        self._efi_entries[idx], self._efi_entries[new_idx] = (
+            self._efi_entries[new_idx],
+            self._efi_entries[idx],
+        )
+        self._rebuild_efi_rows()
+
+    def _save_efi_order(self) -> None:
+        if not self._efi_entries:
+            return
+        order = ",".join(str(entry["id"]) for entry in self._efi_entries)
+        self.run_privileged_action(["set-efi-order", order], f"UEFI 启动顺序已保存 ({order})")
+
     def _collect_config_text(self) -> str:
         idx = self.cmb_grub.get_selected()
         grub_mode = DUALBOOT_MODES[idx] if 0 <= idx < len(DUALBOOT_MODES) else "auto"
+        def_idx = self.cmb_grub_default.get_selected()
+        grub_default = GRUB_DEFAULT_MODES[def_idx] if 0 <= def_idx < len(GRUB_DEFAULT_MODES) else "linux"
         cfg = {
             "FLATHUB_MIRROR_ENABLE": "true" if self.sw_flathub.get_active() else "false",
             "FLATHUB_MIRROR_URL": self.ent_flathub_url.get_text().strip(),
@@ -340,6 +445,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": self.ent_virtual_connector.get_text().strip() or "auto",
             "DUALBOOT_GRUB_ENABLE": grub_mode,
             "DUALBOOT_GRUB_TIMEOUT": str(int(self.spn_grub_timeout.get_value())),
+            "DUALBOOT_GRUB_DEFAULT": grub_default,
             "TAILSCALE_SYSTRAY_ENABLE": "true" if self.sw_tailscale_tray.get_active() else "false",
             "FCITX5_ENABLE": "true" if self.sw_fcitx5.get_active() else "false",
         }
@@ -507,7 +613,7 @@ def run_self_test() -> int:
     """Verify my-bluefin-ctl status output and GUI class initialization."""
     data = fetch_status()
     assert "config" in data and "system" in data, "Invalid status payload"
-    assert len(data["config"]) == 17, f"Expected 17 keys, got {len(data['config'])}"
+    assert len(data["config"]) == 18, f"Expected 18 keys, got {len(data['config'])}"
     if Gtk.init_check() and Gdk.Display.get_default() is not None:
         Adw.init()
         app = MyBluefinApp()
