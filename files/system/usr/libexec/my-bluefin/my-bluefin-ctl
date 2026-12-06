@@ -42,6 +42,7 @@ BOOL_KEYS = {
     "ANDROID_UDEV_ENABLE",
     "SUNSHINE_UDEV_ENABLE",
     "SUNSHINE_STEALTH_TAILSCALE",
+    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE",
     "TAILSCALE_SYSTRAY_ENABLE",
     "FCITX5_ENABLE",
 }
@@ -58,6 +59,8 @@ ALL_KEYS = (
     "SUNSHINE_UDEV_ENABLE",
     "SUNSHINE_STEALTH_TAILSCALE",
     "SUNSHINE_PRIVACY_GUARD_INTERVAL",
+    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE",
+    "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR",
     "DUALBOOT_GRUB_ENABLE",
     "DUALBOOT_GRUB_TIMEOUT",
     "TAILSCALE_SYSTRAY_ENABLE",
@@ -76,6 +79,8 @@ DEFAULT_CONFIG = {
     "SUNSHINE_UDEV_ENABLE": "true",
     "SUNSHINE_STEALTH_TAILSCALE": "true",
     "SUNSHINE_PRIVACY_GUARD_INTERVAL": "0.5",
+    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true",
+    "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": "auto",
     "DUALBOOT_GRUB_ENABLE": "auto",
     "DUALBOOT_GRUB_TIMEOUT": "10",
     "TAILSCALE_SYSTRAY_ENABLE": "true",
@@ -112,6 +117,8 @@ CONFIG_SECTIONS = (
         (
             ("SUNSHINE_STEALTH_TAILSCALE", "是否启用校园网隐身模式（仅绑定 Tailscale IP）(true/false)"),
             ("SUNSHINE_PRIVACY_GUARD_INTERVAL", "隐私屏亮度防篡改守护轮询间隔（秒）"),
+            ("SUNSHINE_VIRTUAL_DISPLAY_ENABLE", "是否启用原生虚拟显示器防窥模式 (true/false)"),
+            ("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "虚拟显示器接管接口 (auto 或如 DP-1)"),
         ),
     ),
     (
@@ -189,6 +196,11 @@ def validate_value(key: str, raw: str) -> str:
         if not (0.1 <= num <= 10.0):
             raise ValueError(f"{key} must be between 0.1 and 10.0")
         return f"{num:g}"
+
+    if key == "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR":
+        if not re.fullmatch(r"[A-Za-z0-9-]+", value):
+            raise ValueError(f"{key} must be 'auto' or a DRM connector name like 'DP-1'")
+        return "auto" if value.lower() == "auto" else value
 
     if key == "DUALBOOT_GRUB_ENABLE":
         low = value.lower()
@@ -382,6 +394,99 @@ def apply_rust_config(base: str) -> None:
         atomic_write_text(RUST_ENV_PATH, content, mode=0o644)
 
 
+def read_edid_firmware_param() -> str:
+    """Read active /sys/module/drm/parameters/edid_firmware setting."""
+    param = Path("/sys/module/drm/parameters/edid_firmware")
+    try:
+        if param.is_file():
+            return param.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def detect_virtual_display_connector(pref: str) -> str:
+    """Resolve explicit or auto-selected iGPU DP connector name (e.g. 'DP-1')."""
+    if pref != "auto":
+        return pref
+
+    active_edid = read_edid_firmware_param()
+    edid_conn = active_edid.split(":", 1)[0].strip() if ":" in active_edid else ""
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.is_dir():
+        return ""
+
+    for conn_dir in sorted(drm_root.glob("card*-DP-*")):
+        name = conn_dir.name
+        if "-" not in name:
+            continue
+        card_name, conn_name = name.split("-", 1)
+        uevent_path = drm_root / card_name / "device" / "uevent"
+        driver = ""
+        try:
+            for line in uevent_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1].strip()
+                    break
+        except OSError:
+            continue
+        if driver not in {"i915", "xe", "amdgpu"}:
+            continue
+        try:
+            status = (conn_dir / "status").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if status == "disconnected" or conn_name == edid_conn:
+            return conn_name
+    return ""
+
+
+def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
+    """Persist and live-apply drm.edid_firmware for native virtual display."""
+    tmpfiles_conf = Path("/etc/tmpfiles.d/99-sunshine-virtual-display.conf")
+    param_path = Path("/sys/module/drm/parameters/edid_firmware")
+    cur_edid = read_edid_firmware_param()
+
+    if not enable:
+        if tmpfiles_conf.exists():
+            tmpfiles_conf.unlink()
+        if param_path.is_file():
+            try:
+                param_path.write_text("", encoding="utf-8")
+            except OSError as exc:
+                print(f"[warn] 清理 edid_firmware 失败: {exc}", file=sys.stderr)
+        old_conn = cur_edid.split(":", 1)[0].strip() if ":" in cur_edid else ""
+        if old_conn and not old_conn.startswith("eDP-"):
+            for st in Path("/sys/class/drm").glob(f"card*-{old_conn}/status"):
+                try:
+                    st.write_text("detect", encoding="utf-8")
+                except OSError:
+                    pass
+        return
+
+    conn = detect_virtual_display_connector(connector_pref)
+    if not conn:
+        print("[warn] 未探测到可用的核显/A卡空闲 DP 接口，跳过虚拟显示器 EDID 配置", file=sys.stderr)
+        return
+
+    edid_file = (
+        "edid/sunshine-virtual.bin"
+        if Path("/usr/lib/firmware/edid/sunshine-virtual.bin").is_file()
+        else "edid/1920x1080.bin"
+    )
+    value = f"{conn}:{edid_file}"
+    atomic_write_text(
+        tmpfiles_conf,
+        f"w /sys/module/drm/parameters/edid_firmware - - - - {value}\n",
+        mode=0o644,
+    )
+    if param_path.is_file():
+        try:
+            param_path.write_text(value, encoding="utf-8")
+        except OSError as exc:
+            print(f"[warn] 即时写入 edid_firmware 失败: {exc}", file=sys.stderr)
+
+
 def apply_flathub_config(enable: bool, mirror_url: str, firstboot: bool) -> None:
     """Sync Flathub mirror timer and ostree contenturl."""
     toggle_systemd_units(("flatpak-ustc-mirror.timer",), enable=enable, user=False)
@@ -451,7 +556,19 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
     )
     if udev_changed and shutil.which("udevadm"):
         run_cmd(["udevadm", "control", "--reload-rules"])
-        run_cmd(["udevadm", "trigger", "--subsystem-match=usb", "--subsystem-match=input"])
+        run_cmd([
+            "udevadm",
+            "trigger",
+            "--subsystem-match=usb",
+            "--subsystem-match=input",
+            "--subsystem-match=drm",
+            "--subsystem-match=backlight",
+        ])
+
+    apply_virtual_display_config(
+        enable=(cfg["SUNSHINE_VIRTUAL_DISPLAY_ENABLE"] == "true"),
+        connector_pref=cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"],
+    )
 
     grub_sync = Path("/usr/libexec/my-bluefin/sync-grub-user-cfg")
     if grub_sync.is_file() and os.access(grub_sync, os.X_OK):
@@ -567,6 +684,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "flathub_contenturl": flathub_contenturl,
             "windows_efi_detected": detect_windows_efi(),
             "grub_user_cfg_installed": grub_installed,
+            "virtual_display_edid": read_edid_firmware_param(),
+            "virtual_display_detected": detect_virtual_display_connector(cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"]),
         },
         "user": user_info,
     }

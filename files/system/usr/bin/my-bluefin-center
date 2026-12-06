@@ -192,10 +192,12 @@ class MyBluefinWindow(Adw.ApplicationWindow):
 
         grp_sunshine = Adw.PreferencesGroup(title="Sunshine 游戏串流与隐私屏")
         self.sw_sunshine_stealth = Adw.SwitchRow(title="校园网隐身模式（仅绑定 Tailscale IP）")
+        self.sw_virtual_display = Adw.SwitchRow(title="启用原生虚拟显示器防窥 (免硬件)")
+        self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动选核显空闲口，或填 DP-1 / HDMI-A-1）")
         self.spn_privacy_interval = Adw.SpinRow.new_with_range(0.1, 10.0, 0.1)
         self.spn_privacy_interval.set_digits(1)
         self.spn_privacy_interval.set_title("隐私屏亮度守护轮询间隔 (秒)")
-        self.spn_privacy_interval.set_subtitle("防止桌面环境自动唤醒物理背光（默认 0.5 秒）")
+        self.spn_privacy_interval.set_subtitle("虚拟屏不可用而回退背光防窥时的守护间隔（默认 0.5 秒）")
 
         self.row_sunshine_ctrl = Adw.ActionRow(title="Sunshine 服务快捷控制")
         box_sun = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
@@ -210,6 +212,8 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self.row_sunshine_ctrl.add_suffix(box_sun)
 
         grp_sunshine.add(self.sw_sunshine_stealth)
+        grp_sunshine.add(self.sw_virtual_display)
+        grp_sunshine.add(self.ent_virtual_connector)
         grp_sunshine.add(self.spn_privacy_interval)
         grp_sunshine.add(self.row_sunshine_ctrl)
         page.add(grp_sunshine)
@@ -304,6 +308,12 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             sun_txt = "运行中" if usr_info.get("sunshine_active") else "未运行"
             self.sw_sunshine_stealth.set_subtitle(f"Tailscale IP: {ts_ip} · Sunshine 状态: {sun_txt}")
 
+            self.sw_virtual_display.set_active(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_ENABLE") == "true")
+            v_edid = sys_info.get("virtual_display_edid") or "未加载 EDID"
+            v_det = sys_info.get("virtual_display_detected") or "无空闲接口"
+            self.sw_virtual_display.set_subtitle(f"探测接口: {v_det} · edid_firmware: {v_edid}")
+            self.ent_virtual_connector.set_text(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "auto"))
+
             try:
                 self.spn_privacy_interval.set_value(float(cfg.get("SUNSHINE_PRIVACY_GUARD_INTERVAL", "0.5")))
             except ValueError:
@@ -326,6 +336,8 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             "SUNSHINE_UDEV_ENABLE": "true" if self.sw_sunshine_udev.get_active() else "false",
             "SUNSHINE_STEALTH_TAILSCALE": "true" if self.sw_sunshine_stealth.get_active() else "false",
             "SUNSHINE_PRIVACY_GUARD_INTERVAL": f"{self.spn_privacy_interval.get_value():.1f}",
+            "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true" if self.sw_virtual_display.get_active() else "false",
+            "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": self.ent_virtual_connector.get_text().strip() or "auto",
             "DUALBOOT_GRUB_ENABLE": grub_mode,
             "DUALBOOT_GRUB_TIMEOUT": str(int(self.spn_grub_timeout.get_value())),
             "TAILSCALE_SYSTRAY_ENABLE": "true" if self.sw_tailscale_tray.get_active() else "false",
@@ -495,7 +507,7 @@ def run_self_test() -> int:
     """Verify my-bluefin-ctl status output and GUI class initialization."""
     data = fetch_status()
     assert "config" in data and "system" in data, "Invalid status payload"
-    assert len(data["config"]) == 15, f"Expected 15 keys, got {len(data['config'])}"
+    assert len(data["config"]) == 17, f"Expected 17 keys, got {len(data['config'])}"
     if Gtk.init_check() and Gdk.Display.get_default() is not None:
         Adw.init()
         app = MyBluefinApp()
