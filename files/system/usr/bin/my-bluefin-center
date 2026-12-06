@@ -1,0 +1,521 @@
+#!/usr/bin/python3 -B
+"""Native GTK4 + Libadwaita Control Center for my-bluefin."""
+
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+
+CTL_SYSTEM = "/usr/libexec/my-bluefin/my-bluefin-ctl"
+CTL_REPO = str(
+    Path(__file__).resolve().parents[1] / "libexec/my-bluefin/my-bluefin-ctl"
+)
+APP_ID = "io.github.myfurina.MyBluefinCenter"
+
+DUALBOOT_MODES = ("auto", "true", "false")
+DUALBOOT_LABELS = (
+    "自动检测宿主机 EFI (auto)",
+    "强制写入 Windows 引导 (true)",
+    "禁用并清理引导项 (false)",
+)
+
+
+def resolve_ctl() -> str:
+    """Resolve installed my-bluefin-ctl path or repo fallback."""
+    if os.path.exists(CTL_SYSTEM):
+        return CTL_SYSTEM
+    if os.path.exists(CTL_REPO):
+        return CTL_REPO
+    return CTL_SYSTEM
+
+
+def fetch_status() -> dict:
+    """Query JSON status from my-bluefin-ctl."""
+    ctl = resolve_ctl()
+    res = subprocess.run([ctl, "status"], capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def format_terminal_command(cmd_args: list[str], pause_after: bool) -> list[str]:
+    """Build terminal emulator invocation running a command cleanly."""
+    quoted = " ".join(shlex.quote(arg) for arg in cmd_args)
+    if pause_after:
+        shell_cmd = f'{quoted}; rc=$?; echo ""; read -rp "执行完成 (退出码: $rc)，按回车键关闭..." _; exit $rc'
+    else:
+        shell_cmd = quoted
+
+    for term in ("wezterm", "ptyxis", "kgx", "gnome-terminal"):
+        if shutil.which(term):
+            if term == "wezterm":
+                return [term, "start", "--", "bash", "-c", shell_cmd]
+            if term == "gnome-terminal":
+                return [term, "--", "bash", "-c", shell_cmd]
+            return [term, "--", "bash", "-c", shell_cmd]
+
+    raise RuntimeError("未找到可用的终端模拟器 (wezterm / ptyxis / kgx / gnome-terminal)")
+
+
+class MyBluefinWindow(Adw.ApplicationWindow):
+    """Main Preferences-style GTK4 + Libadwaita control center window."""
+
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="My Bluefin 控制台", default_width=820, default_height=700)
+        self._busy = False
+        self._suppress_dirty = False
+        self._state: dict = {}
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
+
+        toolbar = Adw.ToolbarView()
+        self.toast_overlay.set_child(toolbar)
+
+        self.view_stack = Adw.ViewStack()
+        toolbar.set_content(self.view_stack)
+
+        header = Adw.HeaderBar()
+        switcher = Adw.ViewSwitcher(stack=self.view_stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="刷新运行状态")
+        self.refresh_btn.connect("clicked", lambda _b: self.refresh_status())
+        header.pack_start(self.refresh_btn)
+
+        self.reset_btn = Gtk.Button(label="恢复默认")
+        self.reset_btn.connect("clicked", lambda _b: self.confirm_reset_defaults())
+        header.pack_start(self.reset_btn)
+
+        self.spinner = Gtk.Spinner()
+        self.apply_btn = Gtk.Button(label="应用更改")
+        self.apply_btn.add_css_class("suggested-action")
+        self.apply_btn.connect("clicked", lambda _b: self.apply_changes())
+        header.pack_end(self.apply_btn)
+        header.pack_end(self.spinner)
+
+        toolbar.add_top_bar(header)
+
+        self._build_pages()
+        self.refresh_status(initial=True)
+
+    def _build_pages(self) -> None:
+        self._build_toggles_page()
+        self._build_mirrors_page()
+        self._build_streaming_maintenance_page()
+
+    def _build_toggles_page(self) -> None:
+        page = Adw.PreferencesPage(title="功能开关", icon_name="preferences-system-symbolic")
+
+        grp_virt = Adw.PreferencesGroup(title="虚拟化与容器")
+        self.sw_kvm = Adw.SwitchRow(title="KVM / Libvirt 虚拟化服务")
+        self.sw_kvm_polkit = Adw.SwitchRow(
+            title="wheel 组免密管理 Libvirt",
+            subtitle="安装 Polkit 规则允许 wheel 用户免密连接系统级 QEMU",
+        )
+        self.sw_podman = Adw.SwitchRow(title="Podman 用户 API Socket")
+        for row in (self.sw_kvm, self.sw_kvm_polkit, self.sw_podman):
+            grp_virt.add(row)
+        page.add(grp_virt)
+
+        grp_udev = Adw.PreferencesGroup(title="硬件设备规则 (udev)")
+        self.sw_android = Adw.SwitchRow(title="Android ADB / Fastboot 设备规则")
+        self.sw_sunshine_udev = Adw.SwitchRow(title="Sunshine 虚拟输入 (uinput) 规则")
+        grp_udev.add(self.sw_android)
+        grp_udev.add(self.sw_sunshine_udev)
+        page.add(grp_udev)
+
+        grp_grub = Adw.PreferencesGroup(title="双系统 GRUB 引导")
+        model = Gtk.StringList.new(list(DUALBOOT_LABELS))
+        self.cmb_grub = Adw.ComboRow(title="Windows 双系统菜单同步", model=model)
+        self.spn_grub_timeout = Adw.SpinRow.new_with_range(0, 60, 1)
+        self.spn_grub_timeout.set_title("GRUB 菜单等待超时 (秒)")
+        self.spn_grub_timeout.set_subtitle("设为 0 可跳过倒计时立即引导默认系统")
+        grp_grub.add(self.cmb_grub)
+        grp_grub.add(self.spn_grub_timeout)
+        page.add(grp_grub)
+
+        grp_desktop = Adw.PreferencesGroup(title="桌面与输入法 (用户级服务)")
+        self.sw_tailscale_tray = Adw.SwitchRow(title="Tailscale 桌面托盘图标")
+        self.sw_fcitx5 = Adw.SwitchRow(
+            title="Fcitx5 输入法用户级服务",
+            subtitle="兼容 GNOME 与 niri Wayland (input-method-v2 / text-input-v3)",
+        )
+        grp_desktop.add(self.sw_tailscale_tray)
+        grp_desktop.add(self.sw_fcitx5)
+        page.add(grp_desktop)
+
+        self.view_stack.add_titled_with_icon(page, "toggles", "功能开关", "preferences-system-symbolic")
+
+    def _build_mirrors_page(self) -> None:
+        page = Adw.PreferencesPage(title="镜像与加速", icon_name="network-server-symbolic")
+
+        grp_flathub = Adw.PreferencesGroup(title="Flathub 应用商店加速")
+        self.sw_flathub = Adw.SwitchRow(title="启用 Flathub 国内镜像与定时测速")
+        self.ent_flathub_url = Adw.EntryRow(title="Flathub contenturl 镜像地址")
+        self.row_flathub_now = Adw.ActionRow(
+            title="立即探测 Fastly 最优节点并同步配置",
+            subtitle="更新 /etc/hosts 最优 IP 与 OSTree contenturl",
+        )
+        btn_opt = Gtk.Button(label="立即测速", valign=Gtk.Align.CENTER)
+        btn_opt.connect("clicked", lambda _b: self.run_privileged_action(["optimize-flathub"], "Flathub 节点优化完成"))
+        self.row_flathub_now.add_suffix(btn_opt)
+        grp_flathub.add(self.sw_flathub)
+        grp_flathub.add(self.ent_flathub_url)
+        grp_flathub.add(self.row_flathub_now)
+        page.add(grp_flathub)
+
+        grp_dev = Adw.PreferencesGroup(
+            title="开发工具链镜像",
+            description="输入 mirror 根域名；留空或填写 official 可恢复官方上游源。",
+        )
+        self.ent_brew = Adw.EntryRow(title="Homebrew 镜像根地址")
+        self.ent_rust = Adw.EntryRow(title="Rustup 工具链镜像根地址")
+        grp_dev.add(self.ent_brew)
+        grp_dev.add(self.ent_rust)
+        page.add(grp_dev)
+
+        self.view_stack.add_titled_with_icon(page, "mirrors", "镜像与加速", "network-server-symbolic")
+
+    def _build_streaming_maintenance_page(self) -> None:
+        page = Adw.PreferencesPage(title="串流与维护", icon_name="applications-system-symbolic")
+
+        grp_sunshine = Adw.PreferencesGroup(title="Sunshine 游戏串流与隐私屏")
+        self.sw_sunshine_stealth = Adw.SwitchRow(title="校园网隐身模式（仅绑定 Tailscale IP）")
+        self.spn_privacy_interval = Adw.SpinRow.new_with_range(0.1, 10.0, 0.1)
+        self.spn_privacy_interval.set_digits(1)
+        self.spn_privacy_interval.set_title("隐私屏亮度守护轮询间隔 (秒)")
+        self.spn_privacy_interval.set_subtitle("防止桌面环境自动唤醒物理背光（默认 0.5 秒）")
+
+        self.row_sunshine_ctrl = Adw.ActionRow(title="Sunshine 服务快捷控制")
+        box_sun = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        btn_start = Gtk.Button(label="启动 / 控制台")
+        btn_start.connect("clicked", lambda _b: self.run_user_action(["sunshine", "ui"], "已触发 Sunshine 启动"))
+        btn_stop = Gtk.Button(label="停止")
+        btn_stop.connect("clicked", lambda _b: self.run_user_action(["sunshine", "stop"], "已停止 Sunshine 服务"))
+        btn_priv = Gtk.Button(label="切换防窥屏")
+        btn_priv.connect("clicked", lambda _b: self.run_user_action(["sunshine", "screen"], "已切换隐私防窥屏"))
+        for btn in (btn_start, btn_stop, btn_priv):
+            box_sun.append(btn)
+        self.row_sunshine_ctrl.add_suffix(box_sun)
+
+        grp_sunshine.add(self.sw_sunshine_stealth)
+        grp_sunshine.add(self.spn_privacy_interval)
+        grp_sunshine.add(self.row_sunshine_ctrl)
+        page.add(grp_sunshine)
+
+        grp_maint = Adw.PreferencesGroup(title="系统维护与个人配置同步")
+        maint_items = (
+            ("系统快照时光机", "创建、浏览或回滚 Btrfs 系统与数据快照", ["snapshot"], False),
+            ("系统出厂自愈与还原", "重置桌面配置、输入法及系统预设 Flatpak", ["reset-system"], False),
+            ("拉取并应用 Dotfiles", "运行 chezmoi update --apply 同步云端配置", ["dotfiles-sync"], True),
+            ("备份并推送 Dotfiles", "导出 dconf 设置并通过 chezmoi 提交推送", ["dotfiles-backup"], True),
+        )
+        for title, subtitle, subcmd, pause in maint_items:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            btn = Gtk.Button(label="在终端运行", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b, c=subcmd, p=pause: self.launch_in_terminal(c, p))
+            row.add_suffix(btn)
+            grp_maint.add(row)
+        page.add(grp_maint)
+
+        self.view_stack.add_titled_with_icon(page, "maint", "串流与维护", "applications-system-symbolic")
+
+    def show_toast(self, message: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for w in (self.apply_btn, self.reset_btn, self.refresh_btn):
+            w.set_sensitive(not busy)
+        if busy:
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+
+    def _populate_from_state(self, data: dict) -> None:
+        self._state = data
+        cfg = data.get("config", {})
+        sys_info = data.get("system", {})
+        usr_info = data.get("user", {})
+
+        self._suppress_dirty = True
+        try:
+            self.sw_kvm.set_active(cfg.get("KVM_ENABLE") == "true")
+            self.sw_kvm.set_subtitle(
+                "当前状态: 运行中 (5 个 libvirt socket)" if sys_info.get("kvm_active") else "当前状态: 已停止"
+            )
+            self.sw_kvm_polkit.set_active(cfg.get("KVM_NOPASSWD_POLKIT") == "true")
+            self.sw_podman.set_active(cfg.get("PODMAN_SOCKET_ENABLE") == "true")
+            self.sw_podman.set_subtitle(
+                "当前状态: 活跃 (podman.socket)" if usr_info.get("podman_socket_active") else "当前状态: 未运行"
+            )
+
+            self.sw_android.set_active(cfg.get("ANDROID_UDEV_ENABLE") == "true")
+            self.sw_android.set_subtitle(
+                "已启用 (/etc/udev/rules.d/51-android.rules)" if sys_info.get("android_udev_installed") else "未安装规则文件"
+            )
+            self.sw_sunshine_udev.set_active(cfg.get("SUNSHINE_UDEV_ENABLE") == "true")
+            self.sw_sunshine_udev.set_subtitle(
+                "已启用 (/etc/udev/rules.d/60-sunshine.rules)" if sys_info.get("sunshine_udev_installed") else "未安装规则文件"
+            )
+
+            mode = cfg.get("DUALBOOT_GRUB_ENABLE", "auto")
+            idx = DUALBOOT_MODES.index(mode) if mode in DUALBOOT_MODES else 0
+            self.cmb_grub.set_selected(idx)
+            efi_txt = "已检测到 Windows EFI" if sys_info.get("windows_efi_detected") else "未检测到 Windows EFI"
+            cfg_txt = "user.cfg 已写入" if sys_info.get("grub_user_cfg_installed") else "未写入 user.cfg"
+            self.cmb_grub.set_subtitle(f"{efi_txt} · {cfg_txt}")
+
+            try:
+                self.spn_grub_timeout.set_value(float(cfg.get("DUALBOOT_GRUB_TIMEOUT", "10")))
+            except ValueError:
+                self.spn_grub_timeout.set_value(10)
+
+            self.sw_tailscale_tray.set_active(cfg.get("TAILSCALE_SYSTRAY_ENABLE") == "true")
+            self.sw_tailscale_tray.set_subtitle(
+                "当前状态: 托盘服务运行中" if usr_info.get("tailscale_systray_active") else "当前状态: 未运行"
+            )
+            self.sw_fcitx5.set_active(cfg.get("FCITX5_ENABLE") == "true")
+            fcitx_state = "运行中" if usr_info.get("fcitx5_active") else "未运行"
+            self.sw_fcitx5.set_subtitle(f"兼容 GNOME 与 niri Wayland · 当前状态: {fcitx_state}")
+
+            self.sw_flathub.set_active(cfg.get("FLATHUB_MIRROR_ENABLE") == "true")
+            timer_txt = "定时器活跃" if sys_info.get("flathub_mirror_timer_active") else "定时器已停止"
+            content_url = sys_info.get("flathub_contenturl") or "官方直连"
+            self.sw_flathub.set_subtitle(f"{timer_txt} · 当前 contenturl: {content_url}")
+
+            self.ent_flathub_url.set_text(cfg.get("FLATHUB_MIRROR_URL", ""))
+            self.ent_brew.set_text(cfg.get("HOMEBREW_MIRROR_BASE", ""))
+            self.ent_rust.set_text(cfg.get("RUSTUP_MIRROR_BASE", ""))
+
+            self.sw_sunshine_stealth.set_active(cfg.get("SUNSHINE_STEALTH_TAILSCALE") == "true")
+            ts_ip = usr_info.get("tailscale_ip") or "未连接"
+            sun_txt = "运行中" if usr_info.get("sunshine_active") else "未运行"
+            self.sw_sunshine_stealth.set_subtitle(f"Tailscale IP: {ts_ip} · Sunshine 状态: {sun_txt}")
+
+            try:
+                self.spn_privacy_interval.set_value(float(cfg.get("SUNSHINE_PRIVACY_GUARD_INTERVAL", "0.5")))
+            except ValueError:
+                self.spn_privacy_interval.set_value(0.5)
+        finally:
+            self._suppress_dirty = False
+
+    def _collect_config_text(self) -> str:
+        idx = self.cmb_grub.get_selected()
+        grub_mode = DUALBOOT_MODES[idx] if 0 <= idx < len(DUALBOOT_MODES) else "auto"
+        cfg = {
+            "FLATHUB_MIRROR_ENABLE": "true" if self.sw_flathub.get_active() else "false",
+            "FLATHUB_MIRROR_URL": self.ent_flathub_url.get_text().strip(),
+            "HOMEBREW_MIRROR_BASE": self.ent_brew.get_text().strip(),
+            "RUSTUP_MIRROR_BASE": self.ent_rust.get_text().strip(),
+            "KVM_ENABLE": "true" if self.sw_kvm.get_active() else "false",
+            "KVM_NOPASSWD_POLKIT": "true" if self.sw_kvm_polkit.get_active() else "false",
+            "PODMAN_SOCKET_ENABLE": "true" if self.sw_podman.get_active() else "false",
+            "ANDROID_UDEV_ENABLE": "true" if self.sw_android.get_active() else "false",
+            "SUNSHINE_UDEV_ENABLE": "true" if self.sw_sunshine_udev.get_active() else "false",
+            "SUNSHINE_STEALTH_TAILSCALE": "true" if self.sw_sunshine_stealth.get_active() else "false",
+            "SUNSHINE_PRIVACY_GUARD_INTERVAL": f"{self.spn_privacy_interval.get_value():.1f}",
+            "DUALBOOT_GRUB_ENABLE": grub_mode,
+            "DUALBOOT_GRUB_TIMEOUT": str(int(self.spn_grub_timeout.get_value())),
+            "TAILSCALE_SYSTRAY_ENABLE": "true" if self.sw_tailscale_tray.get_active() else "false",
+            "FCITX5_ENABLE": "true" if self.sw_fcitx5.get_active() else "false",
+        }
+        return "\n".join(f"{k}={v}" for k, v in cfg.items()) + "\n"
+
+    def refresh_status(self, initial: bool = False) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+
+        def worker() -> None:
+            try:
+                data = fetch_status()
+                GLib.idle_add(self._on_status_loaded, data, None, initial)
+            except Exception as exc:
+                GLib.idle_add(self._on_status_loaded, None, str(exc), initial)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_status_loaded(self, data: dict | None, err: str | None, initial: bool) -> bool:
+        self._set_busy(False)
+        if err:
+            self.show_toast(f"读取状态失败: {err}")
+        elif data is not None:
+            self._populate_from_state(data)
+            if not initial:
+                self.show_toast("状态已刷新")
+        return False
+
+    def apply_changes(self) -> None:
+        if self._busy:
+            return
+        ctl = resolve_ctl()
+        if not os.path.exists(ctl):
+            self.show_toast(f"未找到后端工具: {ctl}")
+            return
+
+        content = self._collect_config_text()
+        fd, tmp_path = tempfile.mkstemp(prefix="my-bluefin-cfg-", suffix=".env")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o644)
+
+        self._set_busy(True)
+
+        def worker() -> None:
+            try:
+                res_sys = subprocess.run(
+                    ["pkexec", ctl, "apply-system", "--config", tmp_path],
+                    capture_output=True,
+                    text=True,
+                )
+                if res_sys.returncode != 0:
+                    err_msg = res_sys.stderr.strip() or res_sys.stdout.strip() or f"退出码 {res_sys.returncode}"
+                    GLib.idle_add(self._on_apply_done, False, f"系统配置应用失败: {err_msg}")
+                    return
+
+                res_usr = subprocess.run([ctl, "apply-user"], capture_output=True, text=True)
+                if res_usr.returncode != 0:
+                    err_msg = res_usr.stderr.strip() or res_usr.stdout.strip() or f"退出码 {res_usr.returncode}"
+                    GLib.idle_add(self._on_apply_done, False, f"用户服务同步失败: {err_msg}")
+                    return
+
+                fresh = fetch_status()
+                GLib.idle_add(self._on_apply_done, True, "全部配置已保存并应用生效", fresh)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_apply_done(self, ok: bool, msg: str, fresh: dict | None = None) -> bool:
+        self._set_busy(False)
+        if fresh is not None:
+            self._populate_from_state(fresh)
+        self.show_toast(msg if ok else msg)
+        return False
+
+    def confirm_reset_defaults(self) -> None:
+        if self._busy:
+            return
+        dialog = Adw.AlertDialog(
+            heading="恢复全部默认配置？",
+            body="将把镜像地址、服务开关、udev 规则和 GRUB 双系统策略恢复为系统出厂默认配置。",
+        )
+        dialog.add_response("cancel", "取消")
+        dialog.add_response("reset", "恢复默认")
+        dialog.set_response_appearance("reset", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_reset_dialog_response)
+        dialog.present(self)
+
+    def _on_reset_dialog_response(self, _dialog: Adw.AlertDialog, response: str) -> None:
+        if response != "reset":
+            return
+        self.run_privileged_action(["reset-defaults"], "已恢复默认配置", also_apply_user=True)
+
+    def run_privileged_action(
+        self, subargs: list[str], success_msg: str, also_apply_user: bool = False
+    ) -> None:
+        if self._busy:
+            return
+        ctl = resolve_ctl()
+        self._set_busy(True)
+
+        def worker() -> None:
+            res = subprocess.run(["pkexec", ctl, *subargs], capture_output=True, text=True)
+            if res.returncode != 0:
+                err_msg = res.stderr.strip() or res.stdout.strip() or f"退出码 {res.returncode}"
+                GLib.idle_add(self._on_apply_done, False, f"操作失败: {err_msg}")
+                return
+            if also_apply_user:
+                subprocess.run([ctl, "apply-user"], capture_output=True, text=True)
+            try:
+                fresh = fetch_status()
+            except Exception:
+                fresh = None
+            GLib.idle_add(self._on_apply_done, True, success_msg, fresh)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def run_user_action(self, subargs: list[str], success_msg: str) -> None:
+        ctl = resolve_ctl()
+
+        def worker() -> None:
+            res = subprocess.run([ctl, *subargs], capture_output=True, text=True)
+            if res.returncode != 0:
+                err_msg = res.stderr.strip() or res.stdout.strip() or f"退出码 {res.returncode}"
+                GLib.idle_add(self.show_toast, f"操作失败: {err_msg}")
+            else:
+                GLib.idle_add(self.show_toast, success_msg)
+                try:
+                    fresh = fetch_status()
+                    GLib.idle_add(self._populate_from_state, fresh)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def launch_in_terminal(self, subargs: list[str], pause_after: bool) -> None:
+        ctl = resolve_ctl()
+        try:
+            cmd = format_terminal_command([ctl, *subargs], pause_after=pause_after)
+            subprocess.Popen(cmd, start_new_session=True)
+        except Exception as exc:
+            self.show_toast(f"启动终端失败: {exc}")
+
+
+class MyBluefinApp(Adw.Application):
+    """Libadwaita application wrapper."""
+
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.connect("activate", self._on_activate)
+
+    def _on_activate(self, _app: Adw.Application) -> None:
+        win = self.props.active_window
+        if win is None:
+            win = MyBluefinWindow(self)
+        win.present()
+
+
+def run_self_test() -> int:
+    """Verify my-bluefin-ctl status output and GUI class initialization."""
+    data = fetch_status()
+    assert "config" in data and "system" in data, "Invalid status payload"
+    assert len(data["config"]) == 15, f"Expected 15 keys, got {len(data['config'])}"
+    if Gtk.init_check() and Gdk.Display.get_default() is not None:
+        Adw.init()
+        app = MyBluefinApp()
+        win = MyBluefinWindow(app)
+        assert win.get_title() == "My Bluefin 控制台"
+        win.destroy()
+        print("my-bluefin-center self-test OK (GUI initialized)")
+    else:
+        print("my-bluefin-center self-test OK (headless)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point."""
+    args = sys.argv[1:] if argv is None else argv
+    if "--self-test" in args:
+        return run_self_test()
+    app = MyBluefinApp()
+    return app.run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

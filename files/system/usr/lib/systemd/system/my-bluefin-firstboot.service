@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply my-bluefin default runtime configuration on first boot
+ConditionPathExists=!/var/lib/my-bluefin/initialized
+After=local-fs.target systemd-udev-trigger.service
+RequiresMountsFor=/etc /var
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/my-bluefin/my-bluefin-ctl apply-system --firstboot
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

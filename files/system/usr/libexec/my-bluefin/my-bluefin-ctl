@@ -1,0 +1,711 @@
+#!/usr/bin/python3 -B
+"""Unified runtime configuration backend and task dispatcher for my-bluefin."""
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlparse
+
+
+CONFIG_PATH = Path("/etc/my-bluefin/config.env")
+DEFAULT_CONFIG_PATH = Path("/usr/share/my-bluefin/config.env.default")
+REPO_DEFAULT_CONFIG_PATH = (
+    Path(__file__).resolve().parents[4] / "usr/share/my-bluefin/config.env.default"
+)
+STATE_INITIALIZED = Path("/var/lib/my-bluefin/initialized")
+TEMPLATE_DIR = Path("/usr/share/my-bluefin/templates")
+
+BREW_ENV_PATH = Path("/etc/homebrew/brew.env")
+RUST_ENV_PATH = Path("/etc/environment.d/10-rust-mirror.conf")
+FLATPAK_REPO = Path("/var/lib/flatpak/repo")
+
+KVM_SOCKETS = (
+    "virtqemud.socket",
+    "virtnetworkd.socket",
+    "virtlogd.socket",
+    "virtnodedevd.socket",
+    "virtstoraged.socket",
+)
+
+BOOL_KEYS = {
+    "FLATHUB_MIRROR_ENABLE",
+    "KVM_ENABLE",
+    "KVM_NOPASSWD_POLKIT",
+    "PODMAN_SOCKET_ENABLE",
+    "ANDROID_UDEV_ENABLE",
+    "SUNSHINE_UDEV_ENABLE",
+    "SUNSHINE_STEALTH_TAILSCALE",
+    "TAILSCALE_SYSTRAY_ENABLE",
+    "FCITX5_ENABLE",
+}
+
+ALL_KEYS = (
+    "FLATHUB_MIRROR_ENABLE",
+    "FLATHUB_MIRROR_URL",
+    "HOMEBREW_MIRROR_BASE",
+    "RUSTUP_MIRROR_BASE",
+    "KVM_ENABLE",
+    "KVM_NOPASSWD_POLKIT",
+    "PODMAN_SOCKET_ENABLE",
+    "ANDROID_UDEV_ENABLE",
+    "SUNSHINE_UDEV_ENABLE",
+    "SUNSHINE_STEALTH_TAILSCALE",
+    "SUNSHINE_PRIVACY_GUARD_INTERVAL",
+    "DUALBOOT_GRUB_ENABLE",
+    "DUALBOOT_GRUB_TIMEOUT",
+    "TAILSCALE_SYSTRAY_ENABLE",
+    "FCITX5_ENABLE",
+)
+
+DEFAULT_CONFIG = {
+    "FLATHUB_MIRROR_ENABLE": "true",
+    "FLATHUB_MIRROR_URL": "https://ipv4.mirrors.ustc.edu.cn/flathub",
+    "HOMEBREW_MIRROR_BASE": "https://mirrors4.tuna.tsinghua.edu.cn",
+    "RUSTUP_MIRROR_BASE": "https://ipv4.mirrors.ustc.edu.cn/rust-static",
+    "KVM_ENABLE": "true",
+    "KVM_NOPASSWD_POLKIT": "true",
+    "PODMAN_SOCKET_ENABLE": "true",
+    "ANDROID_UDEV_ENABLE": "true",
+    "SUNSHINE_UDEV_ENABLE": "true",
+    "SUNSHINE_STEALTH_TAILSCALE": "true",
+    "SUNSHINE_PRIVACY_GUARD_INTERVAL": "0.5",
+    "DUALBOOT_GRUB_ENABLE": "auto",
+    "DUALBOOT_GRUB_TIMEOUT": "10",
+    "TAILSCALE_SYSTRAY_ENABLE": "true",
+    "FCITX5_ENABLE": "true",
+}
+
+CONFIG_SECTIONS = (
+    (
+        "1. 国内镜像源加速",
+        (
+            ("FLATHUB_MIRROR_ENABLE", "是否启用 Flathub 国内镜像加速 (true/false)"),
+            ("FLATHUB_MIRROR_URL", "Flathub 镜像源地址"),
+            ("HOMEBREW_MIRROR_BASE", "Homebrew 镜像根地址（留空或 official 恢复官方源）"),
+            ("RUSTUP_MIRROR_BASE", "Rustup 镜像根地址（留空或 official 恢复官方源）"),
+        ),
+    ),
+    (
+        "2. 虚拟化与容器服务",
+        (
+            ("KVM_ENABLE", "是否启用 KVM / Libvirt 模块化 socket (true/false)"),
+            ("KVM_NOPASSWD_POLKIT", "是否允许 wheel 组免密连接 libvirt (true/false)"),
+            ("PODMAN_SOCKET_ENABLE", "是否启用用户级 Podman API Socket (true/false)"),
+        ),
+    ),
+    (
+        "3. 硬件设备规则 (udev)",
+        (
+            ("ANDROID_UDEV_ENABLE", "是否启用 Android ADB/Fastboot udev 规则 (true/false)"),
+            ("SUNSHINE_UDEV_ENABLE", "是否启用 Sunshine 虚拟手柄 udev 规则 (true/false)"),
+        ),
+    ),
+    (
+        "4. Sunshine 串流与隐私屏",
+        (
+            ("SUNSHINE_STEALTH_TAILSCALE", "是否启用校园网隐身模式（仅绑定 Tailscale IP）(true/false)"),
+            ("SUNSHINE_PRIVACY_GUARD_INTERVAL", "隐私屏亮度防篡改守护轮询间隔（秒）"),
+        ),
+    ),
+    (
+        "5. GRUB 双系统引导",
+        (
+            ("DUALBOOT_GRUB_ENABLE", "Windows 双系统 GRUB 菜单同步模式 (auto/true/false)"),
+            ("DUALBOOT_GRUB_TIMEOUT", "双系统 GRUB 菜单超时秒数 (0-60)"),
+        ),
+    ),
+    (
+        "6. 桌面与输入法 (用户级 systemd)",
+        (
+            ("TAILSCALE_SYSTRAY_ENABLE", "是否启用 Tailscale 桌面托盘图标 (true/false)"),
+            ("FCITX5_ENABLE", "是否启用 Fcitx5 输入法用户级服务 (true/false)"),
+        ),
+    ),
+)
+
+UNSAFE_URL_CHARS = re.compile(r"[\s'\"`$;|&<>\\\x00-\x1f\x7f]")
+
+
+def atomic_write_text(path: Path, content: str, mode: int = 0o644) -> None:
+    """Atomically write text file via temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def validate_url(key: str, raw: str, allow_official: bool) -> str:
+    """Validate and normalize URL or optional 'official' keyword."""
+    value = raw.strip()
+    if allow_official and value.lower() in {"", "official"}:
+        return "" if value == "" else "official"
+    if not value:
+        raise ValueError(f"{key} cannot be empty")
+    if UNSAFE_URL_CHARS.search(value):
+        raise ValueError(f"{key} contains disallowed characters")
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{key} must be a valid http:// or https:// URL")
+    return value.rstrip("/")
+
+
+def validate_value(key: str, raw: str) -> str:
+    """Strictly validate a single whitelisted configuration key."""
+    if key not in ALL_KEYS:
+        raise ValueError(f"Unknown configuration key: {key}")
+
+    value = raw.strip()
+    if key in BOOL_KEYS:
+        low = value.lower()
+        if low not in {"true", "false"}:
+            raise ValueError(f"{key} must be 'true' or 'false', got {raw!r}")
+        return low
+
+    if key == "FLATHUB_MIRROR_URL":
+        return validate_url(key, value, allow_official=False)
+
+    if key in {"HOMEBREW_MIRROR_BASE", "RUSTUP_MIRROR_BASE"}:
+        return validate_url(key, value, allow_official=True)
+
+    if key == "SUNSHINE_PRIVACY_GUARD_INTERVAL":
+        try:
+            num = float(value)
+        except ValueError as exc:
+            raise ValueError(f"{key} must be a number between 0.1 and 10.0") from exc
+        if not (0.1 <= num <= 10.0):
+            raise ValueError(f"{key} must be between 0.1 and 10.0")
+        return f"{num:g}"
+
+    if key == "DUALBOOT_GRUB_ENABLE":
+        low = value.lower()
+        if low not in {"auto", "true", "false"}:
+            raise ValueError(f"{key} must be auto, true, or false")
+        return low
+
+    if key == "DUALBOOT_GRUB_TIMEOUT":
+        if not value.isdigit():
+            raise ValueError(f"{key} must be an integer between 0 and 60")
+        secs = int(value)
+        if not (0 <= secs <= 60):
+            raise ValueError(f"{key} must be between 0 and 60")
+        return str(secs)
+
+    raise ValueError(f"Unhandled key: {key}")
+
+
+def parse_env_file(path: Path, strict: bool = True) -> dict[str, str]:
+    """Safely parse KEY=VALUE lines without executing shell syntax."""
+    parsed: dict[str, str] = {}
+    content = path.read_text(encoding="utf-8")
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            if strict:
+                raise ValueError(f"{path}:{lineno}: invalid syntax (missing '=')")
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        if key not in ALL_KEYS:
+            if strict:
+                raise ValueError(f"{path}:{lineno}: unsupported key {key!r}")
+            continue
+        parsed[key] = validate_value(key, val)
+    return parsed
+
+
+def load_effective_config(override_path: Path | None = None, allow_repo_fallback: bool = False) -> dict[str, str]:
+    """Load default config merged with /etc/my-bluefin/config.env and optional override."""
+    cfg = dict(DEFAULT_CONFIG)
+    if DEFAULT_CONFIG_PATH.is_file():
+        cfg.update(parse_env_file(DEFAULT_CONFIG_PATH, strict=False))
+    elif allow_repo_fallback and REPO_DEFAULT_CONFIG_PATH.is_file():
+        cfg.update(parse_env_file(REPO_DEFAULT_CONFIG_PATH, strict=False))
+
+    if CONFIG_PATH.is_file():
+        cfg.update(parse_env_file(CONFIG_PATH, strict=False))
+
+    if override_path is not None:
+        cfg.update(parse_env_file(override_path, strict=True))
+
+    return cfg
+
+
+def render_config_env(cfg: dict[str, str]) -> str:
+    """Format config dictionary cleanly with section comments."""
+    lines = [
+        "# my-bluefin 运行时动态配置文件",
+        "# 可直接编辑本文件，或通过 \"My Bluefin 控制台\" GUI 图形界面修改并应用。",
+        "# 系统级应用: pkexec /usr/libexec/my-bluefin/my-bluefin-ctl apply-system",
+        "# 用户级应用: /usr/libexec/my-bluefin/my-bluefin-ctl apply-user",
+        "",
+    ]
+    for title, items in CONFIG_SECTIONS:
+        lines.append(f"# {title}")
+        for key, desc in items:
+            lines.append(f"# {desc}")
+            lines.append(f"{key}={cfg[key]}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_cmd(args: list[str], check: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run command quietly capturing output."""
+    return subprocess.run(args, text=True, capture_output=True, check=check)
+
+
+def is_systemd_unit_active(unit: str, user: bool = False) -> bool:
+    """Check whether a systemd unit is active."""
+    cmd = ["systemctl"]
+    if user:
+        cmd.append("--user")
+    cmd.extend(["is-active", "--quiet", unit])
+    try:
+        return subprocess.run(cmd, capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def unit_exists(unit: str, user: bool = False, global_scope: bool = False) -> bool:
+    """Check whether a systemd unit file exists before toggling it."""
+    if global_scope:
+        return any(
+            (base / unit).exists()
+            for base in (Path("/usr/lib/systemd/user"), Path("/etc/systemd/user"), Path("/usr/local/lib/systemd/user"))
+        )
+    cmd = ["systemctl"]
+    if user:
+        cmd.append("--user")
+    cmd.extend(["list-unit-files", unit])
+    try:
+        res = run_cmd(cmd)
+        return res.returncode == 0 and unit in res.stdout
+    except OSError:
+        return False
+
+
+def toggle_systemd_units(
+    units: tuple[str, ...] | list[str],
+    enable: bool,
+    user: bool = False,
+    global_scope: bool = False,
+) -> None:
+    """Enable/disable systemd units across system, user, or --global scopes."""
+    present = [u for u in units if unit_exists(u, user=user, global_scope=global_scope)]
+    if not present:
+        return
+    if global_scope:
+        action = "enable" if enable else "disable"
+        res = run_cmd(["systemctl", "--global", action, *present])
+        if res.returncode != 0 and res.stderr.strip():
+            print(f"[warn] systemctl --global {action}: {res.stderr.strip()}", file=sys.stderr)
+        return
+
+    base = ["systemctl"] + (["--user"] if user else [])
+    action = "enable" if enable else "disable"
+    res = run_cmd(base + [action, "--now", *present])
+    if res.returncode != 0 and res.stderr.strip():
+        print(f"[warn] {' '.join(base + [action, '--now'])}: {res.stderr.strip()}", file=sys.stderr)
+
+
+def sync_rule_file(template_name: str, target_path: Path, enable: bool) -> bool:
+    """Install or remove a rule file from templates; returns True if changed."""
+    src = TEMPLATE_DIR / template_name
+    if enable:
+        if not src.is_file():
+            print(f"[warn] 模板文件缺失: {src}", file=sys.stderr)
+            return False
+        want = src.read_bytes()
+        if target_path.is_file() and target_path.read_bytes() == want:
+            return False
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", dir=str(target_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(want)
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, target_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return True
+
+    if target_path.exists():
+        target_path.unlink()
+        return True
+    return False
+
+
+def apply_homebrew_config(base: str) -> None:
+    """Apply or clear /etc/homebrew/brew.env."""
+    if base in {"", "official"}:
+        content = "# Upstream official Homebrew defaults (mirrors disabled via my-bluefin)\n"
+    else:
+        content = (
+            f"HOMEBREW_API_DOMAIN={base}/homebrew-bottles/api\n"
+            f"HOMEBREW_BOTTLE_DOMAIN={base}/homebrew-bottles\n"
+            f"HOMEBREW_BREW_GIT_REMOTE={base}/git/homebrew/brew.git\n"
+            f"HOMEBREW_CORE_GIT_REMOTE={base}/git/homebrew/homebrew-core.git\n"
+        )
+    atomic_write_text(BREW_ENV_PATH, content, mode=0o644)
+
+
+def apply_rust_config(base: str) -> None:
+    """Apply or remove /etc/environment.d/10-rust-mirror.conf."""
+    if base in {"", "official"}:
+        if RUST_ENV_PATH.exists():
+            RUST_ENV_PATH.unlink()
+    else:
+        content = (
+            f"RUSTUP_DIST_SERVER={base}\n"
+            f"RUSTUP_UPDATE_ROOT={base}/rustup\n"
+        )
+        atomic_write_text(RUST_ENV_PATH, content, mode=0o644)
+
+
+def apply_flathub_config(enable: bool, mirror_url: str, firstboot: bool) -> None:
+    """Sync Flathub mirror timer and ostree contenturl."""
+    toggle_systemd_units(("flatpak-ustc-mirror.timer",), enable=enable, user=False)
+
+    if firstboot:
+        if FLATPAK_REPO.exists() and shutil.which("ostree"):
+            if enable:
+                run_cmd(["ostree", "config", f"--repo={FLATPAK_REPO}", "set", 'remote "flathub".contenturl', mirror_url])
+            else:
+                run_cmd(["ostree", "config", f"--repo={FLATPAK_REPO}", "unset", 'remote "flathub".contenturl'])
+        return
+
+    optimizer = Path("/usr/bin/optimize-flathub")
+    if optimizer.is_file() and os.access(optimizer, os.X_OK):
+        res = run_cmd([str(optimizer)])
+        if res.returncode != 0 and res.stderr.strip():
+            print(f"[warn] optimize-flathub: {res.stderr.strip()}", file=sys.stderr)
+
+
+def cmd_apply_system(args: argparse.Namespace) -> int:
+    """Validate config and apply all system-level settings (requires root)."""
+    if os.geteuid() != 0:
+        print("错误: apply-system 需要 root 权限，请使用 pkexec /usr/libexec/my-bluefin/my-bluefin-ctl apply-system", file=sys.stderr)
+        return 1
+
+    override = Path(args.config) if args.config else None
+    if override is not None and not override.is_file():
+        print(f"错误: 配置文件不存在: {override}", file=sys.stderr)
+        return 1
+
+    try:
+        cfg = load_effective_config(override_path=override, allow_repo_fallback=False)
+    except ValueError as exc:
+        print(f"错误: 配置校验失败: {exc}", file=sys.stderr)
+        return 1
+
+    atomic_write_text(CONFIG_PATH, render_config_env(cfg), mode=0o644)
+
+    apply_homebrew_config(cfg["HOMEBREW_MIRROR_BASE"])
+    apply_rust_config(cfg["RUSTUP_MIRROR_BASE"])
+    apply_flathub_config(
+        enable=(cfg["FLATHUB_MIRROR_ENABLE"] == "true"),
+        mirror_url=cfg["FLATHUB_MIRROR_URL"],
+        firstboot=args.firstboot,
+    )
+
+    toggle_systemd_units(KVM_SOCKETS, enable=(cfg["KVM_ENABLE"] == "true"), user=False)
+    toggle_systemd_units(("podman.socket",), enable=(cfg["PODMAN_SOCKET_ENABLE"] == "true"), global_scope=True)
+    toggle_systemd_units(("tailscale-systray.service",), enable=(cfg["TAILSCALE_SYSTRAY_ENABLE"] == "true"), global_scope=True)
+    toggle_systemd_units(("fcitx5.service",), enable=(cfg["FCITX5_ENABLE"] == "true"), global_scope=True)
+    sync_rule_file(
+        "50-libvirt-nopasswd.rules",
+        Path("/etc/polkit-1/rules.d/50-libvirt-nopasswd.rules"),
+        enable=(cfg["KVM_NOPASSWD_POLKIT"] == "true"),
+    )
+
+    udev_changed = False
+    udev_changed |= sync_rule_file(
+        "51-android.rules",
+        Path("/etc/udev/rules.d/51-android.rules"),
+        enable=(cfg["ANDROID_UDEV_ENABLE"] == "true"),
+    )
+    udev_changed |= sync_rule_file(
+        "60-sunshine.rules",
+        Path("/etc/udev/rules.d/60-sunshine.rules"),
+        enable=(cfg["SUNSHINE_UDEV_ENABLE"] == "true"),
+    )
+    if udev_changed and shutil.which("udevadm"):
+        run_cmd(["udevadm", "control", "--reload-rules"])
+        run_cmd(["udevadm", "trigger", "--subsystem-match=usb", "--subsystem-match=input"])
+
+    grub_sync = Path("/usr/libexec/my-bluefin/sync-grub-user-cfg")
+    if grub_sync.is_file() and os.access(grub_sync, os.X_OK):
+        res = run_cmd([str(grub_sync)])
+        if res.returncode != 0 and res.stderr.strip():
+            print(f"[warn] sync-grub-user-cfg: {res.stderr.strip()}", file=sys.stderr)
+
+    if args.firstboot:
+        STATE_INITIALIZED.parent.mkdir(parents=True, exist_ok=True)
+        STATE_INITIALIZED.write_text("initialized\n", encoding="utf-8")
+
+    print("系统级配置已应用。")
+    return 0
+
+
+def cmd_apply_user(_args: argparse.Namespace) -> int:
+    """Apply user-level systemd units and session environment variables."""
+    if os.geteuid() == 0:
+        print("错误: apply-user 应在普通用户会话中运行，请勿使用 sudo/pkexec。", file=sys.stderr)
+        return 1
+
+    cfg = load_effective_config(allow_repo_fallback=True)
+    toggle_systemd_units(("podman.socket",), enable=(cfg["PODMAN_SOCKET_ENABLE"] == "true"), user=True)
+    toggle_systemd_units(("tailscale-systray.service",), enable=(cfg["TAILSCALE_SYSTRAY_ENABLE"] == "true"), user=True)
+    toggle_systemd_units(("fcitx5.service",), enable=(cfg["FCITX5_ENABLE"] == "true"), user=True)
+
+    rust_base = cfg["RUSTUP_MIRROR_BASE"]
+    if rust_base in {"", "official"}:
+        run_cmd(["systemctl", "--user", "unset-environment", "RUSTUP_DIST_SERVER", "RUSTUP_UPDATE_ROOT"])
+    else:
+        run_cmd(
+            [
+                "systemctl",
+                "--user",
+                "set-environment",
+                f"RUSTUP_DIST_SERVER={rust_base}",
+                f"RUSTUP_UPDATE_ROOT={rust_base}/rustup",
+            ]
+        )
+
+    print("用户级服务与环境变量已同步。")
+    return 0
+
+
+def detect_windows_efi() -> bool:
+    """Detect whether a Windows EFI bootloader exists on disk."""
+    candidates = (
+        Path("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi"),
+        Path("/boot/EFI/Microsoft/Boot/bootmgfw.efi"),
+    )
+    if any(p.is_file() for p in candidates):
+        return True
+    try:
+        for base in (Path("/boot/efi/EFI"), Path("/boot/EFI")):
+            if base.is_dir():
+                for child in base.rglob("bootmgfw.efi"):
+                    if child.is_file():
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    """Print merged config and live system/user states as JSON."""
+    cfg = load_effective_config(allow_repo_fallback=True)
+
+    flathub_contenturl = ""
+    if FLATPAK_REPO.exists() and shutil.which("ostree"):
+        res = run_cmd(["ostree", "config", f"--repo={FLATPAK_REPO}", "get", 'remote "flathub".contenturl'])
+        if res.returncode == 0:
+            flathub_contenturl = res.stdout.strip()
+
+    grub_installed = False
+    for path in (Path("/boot/grub2/user.cfg"), Path("/boot/efi/EFI/fedora/user.cfg")):
+        try:
+            if path.is_file() and "Windows Boot Manager" in path.read_text(encoding="utf-8", errors="ignore"):
+                grub_installed = True
+                break
+        except OSError:
+            pass
+
+    user_info: dict[str, object] = {}
+    if os.geteuid() != 0:
+        ts_connected = False
+        ts_ip = ""
+        if shutil.which("tailscale"):
+            ts_res = run_cmd(["tailscale", "status"])
+            ts_connected = ts_res.returncode == 0 and "stopped" not in ts_res.stdout.lower()
+            if ts_connected:
+                ip_res = run_cmd(["tailscale", "ip", "-4"])
+                if ip_res.returncode == 0 and ip_res.stdout.strip():
+                    ts_ip = ip_res.stdout.strip().splitlines()[0]
+
+        user_info = {
+            "podman_socket_active": is_systemd_unit_active("podman.socket", user=True),
+            "tailscale_systray_active": is_systemd_unit_active("tailscale-systray.service", user=True),
+            "fcitx5_active": is_systemd_unit_active("fcitx5.service", user=True),
+            "sunshine_active": is_systemd_unit_active("sunshine.service", user=True),
+            "tailscale_connected": ts_connected,
+            "tailscale_ip": ts_ip,
+        }
+
+    payload = {
+        "config": cfg,
+        "system": {
+            "initialized": STATE_INITIALIZED.exists(),
+            "kvm_active": is_systemd_unit_active("virtqemud.socket", user=False),
+            "kvm_polkit_installed": Path("/etc/polkit-1/rules.d/50-libvirt-nopasswd.rules").is_file(),
+            "android_udev_installed": Path("/etc/udev/rules.d/51-android.rules").is_file(),
+            "sunshine_udev_installed": Path("/etc/udev/rules.d/60-sunshine.rules").is_file(),
+            "flathub_mirror_timer_active": is_systemd_unit_active("flatpak-ustc-mirror.timer", user=False),
+            "flathub_contenturl": flathub_contenturl,
+            "windows_efi_detected": detect_windows_efi(),
+            "grub_user_cfg_installed": grub_installed,
+        },
+        "user": user_info,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_reset_defaults(_args: argparse.Namespace) -> int:
+    """Reset system configuration back to factory defaults."""
+    if not DEFAULT_CONFIG_PATH.is_file():
+        print(f"错误: 默认配置模板不存在: {DEFAULT_CONFIG_PATH}", file=sys.stderr)
+        return 1
+    ns = argparse.Namespace(config=str(DEFAULT_CONFIG_PATH), firstboot=False)
+    return cmd_apply_system(ns)
+
+
+def exec_tool(executable: str, extra_args: list[str]) -> int:
+    """Replace current process with target helper executable."""
+    if not os.path.exists(executable):
+        print(f"错误: 未找到组件: {executable}", file=sys.stderr)
+        return 1
+    os.execv(executable, [executable, *extra_args])
+    return 0
+
+
+def chezmoi_env() -> dict[str, str]:
+    """Build environment ensuring Homebrew chezmoi is on PATH."""
+    env = dict(os.environ)
+    env["PATH"] = f"/home/linuxbrew/.linuxbrew/bin:{env.get('PATH', '')}"
+    return env
+
+
+def cmd_dotfiles_sync(_args: argparse.Namespace) -> int:
+    """Pull and apply latest dotfiles with chezmoi."""
+    env = chezmoi_env()
+    chezmoi = shutil.which("chezmoi", path=env["PATH"])
+    if not chezmoi:
+        print("错误: 未找到 chezmoi，请先确认 Homebrew 工具链已安装。", file=sys.stderr)
+        return 1
+    return subprocess.run([chezmoi, "update", "--apply"], env=env).returncode
+
+
+def cmd_dotfiles_backup(_args: argparse.Namespace) -> int:
+    """Export GNOME dconf and commit/push local dotfiles changes."""
+    env = chezmoi_env()
+    chezmoi = shutil.which("chezmoi", path=env["PATH"])
+    if not chezmoi:
+        print("错误: 未找到 chezmoi，请先确认 Homebrew 工具链已安装。", file=sys.stderr)
+        return 1
+
+    export_script = Path.home() / ".local/share/chezmoi/scripts/export-dconf.sh"
+    if export_script.is_file() and os.access(export_script, os.X_OK):
+        subprocess.run([str(export_script)], env=env, check=True)
+
+    subprocess.run([chezmoi, "re-add"], env=env, check=True)
+    subprocess.run([chezmoi, "git", "--", "add", "-A"], env=env, check=True)
+
+    diff = subprocess.run([chezmoi, "git", "--", "diff", "--cached", "--quiet"], env=env)
+    if diff.returncode == 0:
+        print("✔ 当前个人配置已是最新，无需提交。")
+        return 0
+
+    print("=== 待提交的变更 ===")
+    subprocess.run([chezmoi, "git", "--", "status", "-s"], env=env, check=False)
+    try:
+        ans = input("是否提交并推送到远端 dotfiles 仓库? [y/N] ").strip().lower()
+    except EOFError:
+        ans = "n"
+
+    if ans in {"y", "yes"}:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        subprocess.run(
+            [chezmoi, "git", "--", "commit", "-m", f"chore: update dotfiles ({stamp})"],
+            env=env,
+            check=True,
+        )
+        subprocess.run([chezmoi, "git", "--", "push"], env=env, check=True)
+        print("✔ 已提交并推送至 dotfiles 远端仓库。")
+    else:
+        print("已保留在暂存区，可稍后手动执行 chezmoi git -- commit && chezmoi git -- push。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct top-level CLI parser."""
+    parser = argparse.ArgumentParser(prog="my-bluefin-ctl", description="my-bluefin 运行时控制与状态管理工具")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="输出 JSON 格式的当前配置与实时运行状态")
+
+    p_sys = sub.add_parser("apply-system", help="校验并应用系统级动态配置（需 root）")
+    p_sys.add_argument("--config", help="指定待应用的新配置文件路径")
+    p_sys.add_argument("--firstboot", action="store_true", help="首次开机初始化模式（跳过阻塞测速）")
+
+    sub.add_parser("apply-user", help="应用当前用户的 systemd 服务与环境变量")
+    sub.add_parser("reset-defaults", help="恢复出厂默认配置（需 root）")
+
+    p_opt = sub.add_parser("optimize-flathub", help="立即执行 Flathub 节点测速与配置同步")
+    p_opt.add_argument("args", nargs=argparse.REMAINDER)
+
+    p_sun = sub.add_parser("sunshine", help="管理 Sunshine 串流服务与隐私屏")
+    p_sun.add_argument("args", nargs=argparse.REMAINDER)
+
+    sub.add_parser("dotfiles-sync", help="从远端拉取并应用 chezmoi Dotfiles")
+    sub.add_parser("dotfiles-backup", help="导出 dconf 并交互式提交推送 dotfiles")
+
+    p_snap = sub.add_parser("snapshot", help="启动系统快照时光机面板")
+    p_snap.add_argument("args", nargs=argparse.REMAINDER)
+
+    p_rst = sub.add_parser("reset-system", help="启动系统出厂自愈与还原工具")
+    p_rst.add_argument("args", nargs=argparse.REMAINDER)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    dispatch = {
+        "status": cmd_status,
+        "apply-system": cmd_apply_system,
+        "apply-user": cmd_apply_user,
+        "reset-defaults": cmd_reset_defaults,
+        "dotfiles-sync": cmd_dotfiles_sync,
+        "dotfiles-backup": cmd_dotfiles_backup,
+    }
+    if args.command in dispatch:
+        return dispatch[args.command](args)
+
+    exec_map = {
+        "optimize-flathub": "/usr/bin/optimize-flathub",
+        "sunshine": "/usr/libexec/my-bluefin/sunshine-gui-launcher",
+        "snapshot": "/usr/libexec/my-bluefin/system-snapshot",
+        "reset-system": "/usr/libexec/my-bluefin/system-factory-reset",
+    }
+    return exec_tool(exec_map[args.command], getattr(args, "args", []))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

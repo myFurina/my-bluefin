@@ -79,7 +79,11 @@ do_reset_flatpaks() {
 
     if [ -x /usr/libexec/my-bluefin/system-flatpak-incremental-setup ]; then
         log_info "正在核验并补全出厂预设 Flatpak 套件..."
-        /usr/libexec/my-bluefin/system-flatpak-incremental-setup 2>/dev/null || true
+        if [ "$(id -u)" -eq 0 ]; then
+            /usr/libexec/my-bluefin/system-flatpak-incremental-setup 2>/dev/null || true
+        else
+            sudo /usr/libexec/my-bluefin/system-flatpak-incremental-setup 2>/dev/null || true
+        fi
     fi
     log_success "Flatpak 沙盒权限已重置，官方应用已补全！"
 }

@@ -40,16 +40,37 @@ BRIGHTNESS_KEYS=(
     "screen-brightness-cycle-monitor"
 )
 
+read_guard_interval() {
+    local cfg_file="/etc/my-bluefin/config.env"
+    local val="0.5"
+    if [ -f "$cfg_file" ]; then
+        local raw=""
+        raw=$(grep -E '^[[:space:]]*SUNSHINE_PRIVACY_GUARD_INTERVAL=' "$cfg_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
+        if [[ "$raw" =~ ^[0-9]+([.][0-9]+)?$ ]] && [ "$raw" != "0" ] && [ "$raw" != "0.0" ]; then
+            val="$raw"
+        fi
+    fi
+    echo "$val"
+}
+
 stop_pid_file() {
     local pid_file="$1"
     if [ -f "$pid_file" ]; then
         local pid=""
         read -r pid < "$pid_file" 2>/dev/null || true
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            pkill -P "$pid" 2>/dev/null || true
-            kill "$pid" 2>/dev/null || true
+            kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
         fi
         rm -f "$pid_file"
+    fi
+    local unit_file="${pid_file}.unit"
+    if [ -f "$unit_file" ]; then
+        local unit_name=""
+        read -r unit_name < "$unit_file" 2>/dev/null || true
+        if [ -n "$unit_name" ]; then
+            systemctl --user stop "$unit_name" 2>/dev/null || true
+        fi
+        rm -f "$unit_file"
     fi
 }
 
@@ -149,29 +170,41 @@ start_unlock_watcher() {
     stop_unlock_watcher
     mkdir -p "$RUNTIME_DIR"
     # 后台轻量监听 GNOME 锁屏解除事件 (ActiveChanged -> false)
-    # 利用 stdbuf -oL 强制实时行缓冲，一旦用户在电脑前输入密码解锁，0ms 自动恢复物理声卡原本音量
-    (
-        local watcher_pid=$BASHPID
+    # 放入独立 user scope（脱离 sunshine.service cgroup，防止停止串流时误杀解锁恢复监听），并关闭继承 stdio 句柄
+    local watcher_script='
+        set -u
+        restore_audio_cmd="$1"
+        pid_file="$2"
         if command -v dbus-monitor >/dev/null 2>&1; then
-            local mon_cmd=(dbus-monitor)
+            mon_cmd=(dbus-monitor)
             if command -v stdbuf >/dev/null 2>&1; then
                 mon_cmd=(stdbuf -oL -eL dbus-monitor)
             fi
-            "${mon_cmd[@]}" --session "interface='org.gnome.ScreenSaver',member='ActiveChanged'" 2>/dev/null | \
+            "${mon_cmd[@]}" --session "interface='\''org.gnome.ScreenSaver'\'',member='\''ActiveChanged'\''" </dev/null 2>/dev/null | \
             while IFS= read -r line; do
                 if [[ "$line" =~ boolean[[:space:]]+false ]]; then
-                    restore_physical_audio
-                    rm -f "$UNLOCK_WATCHER_PID_FILE"
-                    pkill -P "$watcher_pid" 2>/dev/null || true
+                    "$restore_audio_cmd" restore-audio-only 2>/dev/null || true
+                    rm -f "$pid_file"
                     break
                 fi
             done
         else
-            restore_physical_audio
+            "$restore_audio_cmd" restore-audio-only 2>/dev/null || true
         fi
-        rm -f "$UNLOCK_WATCHER_PID_FILE"
-    ) &
-    echo $! > "$UNLOCK_WATCHER_PID_FILE"
+        rm -f "$pid_file"
+    '
+    local self_path
+    self_path="$(readlink -f "$0")"
+    if command -v systemd-run >/dev/null 2>&1; then
+        local scope_unit="sunshine-unlock-watcher-$$"
+        echo "$scope_unit" > "${UNLOCK_WATCHER_PID_FILE}.unit"
+        systemd-run --user --scope --unit="$scope_unit" --property=KillMode=control-group \
+            bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" </dev/null >/dev/null 2>&1 &
+        echo $! > "$UNLOCK_WATCHER_PID_FILE"
+    else
+        setsid bash -c "$watcher_script" _ "$self_path" "$UNLOCK_WATCHER_PID_FILE" </dev/null >/dev/null 2>&1 &
+        echo $! > "$UNLOCK_WATCHER_PID_FILE"
+    fi
 }
 
 ensure_media_app_configs() {
@@ -277,7 +310,7 @@ start_idle_inhibitor() {
     stop_idle_inhibitor
     mkdir -p "$RUNTIME_DIR"
     if command -v systemd-inhibit >/dev/null 2>&1; then
-        systemd-inhibit --what=idle:sleep --who="Sunshine" --why="Streaming in privacy mode" --mode=block sleep infinity >/dev/null 2>&1 &
+        setsid systemd-inhibit --what=idle:sleep --who="Sunshine" --why="Streaming in privacy mode" --mode=block sleep infinity </dev/null >/dev/null 2>&1 &
         echo $! > "$INHIBIT_PID_FILE"
     fi
 }
@@ -289,22 +322,38 @@ stop_idle_inhibitor() {
 start_brightness_guardian() {
     stop_brightness_guardian
     mkdir -p "$RUNTIME_DIR"
-    # 启动后台守护循环（使用 Bash 内置 read 零 fork 开销，每 200ms 兜底锁定背光与供电为关断状态）
-    (
+    local interval
+    interval=$(read_guard_interval)
+    # 启动后台守护循环（使用 Bash 内置 read + FIFO 零 fork 等待，关闭继承 stdio 避免 Sunshine/调用方挂起）
+    setsid bash -c '
+        backlight_dir="$1"
+        interval="$2"
+        fifo="$3"
+        trap "rm -f \"$fifo\"" EXIT
+        fd=""
+        if mkfifo "$fifo" 2>/dev/null && exec {fd}<>"$fifo" 2>/dev/null; then
+            use_fifo=1
+        else
+            use_fifo=0
+        fi
         while true; do
             cur_b=0
             cur_p=0
-            read -r cur_b < "${BACKLIGHT_DIR}/brightness" 2>/dev/null || cur_b=0
-            read -r cur_p < "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || cur_p=0
+            read -r cur_b < "${backlight_dir}/brightness" 2>/dev/null || cur_b=0
+            read -r cur_p < "${backlight_dir}/bl_power" 2>/dev/null || cur_p=0
             if [ "${cur_b:-0}" -ne 0 ]; then
-                echo 0 > "${BACKLIGHT_DIR}/brightness" 2>/dev/null || true
+                echo 0 > "${backlight_dir}/brightness" 2>/dev/null || true
             fi
             if [ "${cur_p:-0}" -ne 4 ]; then
-                echo 4 > "${BACKLIGHT_DIR}/bl_power" 2>/dev/null || true
+                echo 4 > "${backlight_dir}/bl_power" 2>/dev/null || true
             fi
-            sleep 0.2
+            if [ "$use_fifo" -eq 1 ]; then
+                read -r -t "$interval" -u "$fd" || true
+            else
+                sleep "$interval"
+            fi
         done
-    ) &
+    ' _ "$BACKLIGHT_DIR" "$interval" "${RUNTIME_DIR}/guardian.fifo.$$" </dev/null >/dev/null 2>&1 &
     echo $! > "$GUARDIAN_PID_FILE"
 }
 
@@ -599,6 +648,9 @@ case "$action" in
         ;;
     "on"|"restore")
         turn_on_screen "$lock_mode"
+        ;;
+    "restore-audio-only")
+        restore_physical_audio
         ;;
     "toggle")
         cur_b=$(get_current_brightness)

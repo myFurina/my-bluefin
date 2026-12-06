@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=My Bluefin 控制台
+Name[en_US]=My Bluefin Control Center
+Comment=开关系统功能、调整国内外镜像源与管理串流快照工具
+Comment[en_US]=Toggle system features, manage domestic mirrors, Sunshine streaming, and snapshots
+Exec=/usr/bin/my-bluefin-center
+Icon=preferences-system-symbolic
+Terminal=false
+Type=Application
+Categories=Settings;
+Keywords=bluefin;control;mirror;kvm;podman;sunshine;fcitx5;grub;snapshot;dotfiles;控制台;镜像;设置;

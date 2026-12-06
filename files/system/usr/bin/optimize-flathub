@@ -34,7 +34,8 @@ RESTORECON = "/usr/sbin/restorecon"
 
 DOMAIN = "dl.flathub.org"
 OFFICIAL_REPO_URL = "https://dl.flathub.org/repo/"
-MIRROR_CONTENT_URL = "https://ipv4.mirrors.ustc.edu.cn/flathub"
+DEFAULT_MIRROR_CONTENT_URL = "https://ipv4.mirrors.ustc.edu.cn/flathub"
+CONFIG_ENV_PATH = "/etc/my-bluefin/config.env"
 CANDIDATES = [
     "151.101.1.91", "151.101.65.91", "151.101.129.91",
     "151.101.193.91", "146.75.113.91", "199.232.161.91",
@@ -222,10 +223,37 @@ def update_hosts(ip, dry_run):
         lock.close()
 
 
-def configure_flatpak(dry_run):
+def load_mirror_config():
+    """Safely read FLATHUB_MIRROR_ENABLE and FLATHUB_MIRROR_URL from /etc/my-bluefin/config.env."""
+    enable = True
+    url = DEFAULT_MIRROR_CONTENT_URL
+    if not os.path.isfile(CONFIG_ENV_PATH):
+        return enable, url
+    try:
+        with open(CONFIG_ENV_PATH, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("\"'")
+                if k == "FLATHUB_MIRROR_ENABLE":
+                    enable = v.lower() == "true"
+                elif k == "FLATHUB_MIRROR_URL" and v.startswith(("https://", "http://")):
+                    url = v.rstrip("/")
+    except OSError:
+        pass
+    return enable, url
+
+
+def configure_flatpak(dry_run, mirror_enable, mirror_url):
     if dry_run:
         log(f"[dry-run] 将配置 flathub 主地址为官方源 {OFFICIAL_REPO_URL} (AppStream/元数据走已优化的 Fastly 节点)")
-        log(f"[dry-run] 将配置 flathub contenturl 为镜像源 {MIRROR_CONTENT_URL} (大包走中科大高速拉取)")
+        if mirror_enable:
+            log(f"[dry-run] 将配置 flathub contenturl 为镜像源 {mirror_url} (大包高速拉取)")
+        else:
+            log("[dry-run] 已关闭 Flathub 国内镜像，将清理 contenturl（恢复官方直连）")
         return
 
     # 1. 确保 flathub 主 URL 始终为官方源 (确保 AppStream 元数据、更新摘要 100% 完整可用)
@@ -236,21 +264,30 @@ def configure_flatpak(dry_run):
     else:
         log(f"配置主源失败: {m.stderr.strip()}")
 
-    # 2. 通过 OSTree 原生 contenturl 配置应用本体大包镜像加速
-    ostree_res = subprocess.run(
-        ["ostree", "config", "--repo=/var/lib/flatpak/repo", "set",
-         'remote "flathub".contenturl', MIRROR_CONTENT_URL],
-        capture_output=True, text=True
-    )
-    if ostree_res.returncode == 0:
-        log(f"flathub 内容加速源已配置: contenturl -> {MIRROR_CONTENT_URL}")
+    # 2. 根据动态配置开启或关闭 OSTree 原生 contenturl 镜像加速
+    if mirror_enable:
+        ostree_res = subprocess.run(
+            ["ostree", "config", "--repo=/var/lib/flatpak/repo", "set",
+             'remote "flathub".contenturl', mirror_url],
+            capture_output=True, text=True
+        )
+        if ostree_res.returncode == 0:
+            log(f"flathub 内容加速源已配置: contenturl -> {mirror_url}")
+        else:
+            log(f"配置内容加速源失败: {ostree_res.stderr.strip()}")
     else:
-        log(f"配置内容加速源失败: {ostree_res.stderr.strip()}")
+        ostree_res = subprocess.run(
+            ["ostree", "config", "--repo=/var/lib/flatpak/repo", "unset",
+             'remote "flathub".contenturl'],
+            capture_output=True, text=True
+        )
+        if ostree_res.returncode == 0:
+            log("flathub 内容加速源已移除 (恢复官方源直连)")
 
     # 3. 自动禁用 fedora 冲突源
     subprocess.run([FLATPAK, "remote-modify", "--system", "--disable", "fedora"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    log("flathub 官方元数据 + 镜像大包分流架构已就绪")
+    log("flathub 官方元数据 + 镜像大包分流架构状态已同步")
 
 
 def main(argv):
@@ -261,6 +298,14 @@ def main(argv):
     if os.geteuid() != 0 and not dry_run:
         log("非 root，自动进入 dry-run")
         dry_run = True
+
+    mirror_enable, mirror_url = load_mirror_config()
+    if not mirror_enable:
+        log("==> 检测到 FLATHUB_MIRROR_ENABLE=false，清理 /etc/hosts 加速记录并恢复官方源直连")
+        update_hosts(None, dry_run)
+        configure_flatpak(dry_run, False, mirror_url)
+        log("==> 完成")
+        return 0
 
     log(f"==> 探测 {DOMAIN} 候选节点（动态 DoH + 本地池，3 次采样 / 6s）")
     ip, any_reachable = pick_node()
@@ -273,7 +318,7 @@ def main(argv):
     else:
         log("==> 当前网络不可达，保留现有 /etc/hosts 记录")
 
-    configure_flatpak(dry_run)
+    configure_flatpak(dry_run, True, mirror_url)
     log("==> 完成")
     return 0
 

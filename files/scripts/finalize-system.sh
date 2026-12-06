@@ -5,16 +5,16 @@ set -euo pipefail
 # 1. 修正静态文件权限与建立 systemd 服务软链接
 # ==============================================================================
 echo "==> 正在校准系统脚本权限、建立服务软链接并编译 GSettings Schema..."
-chmod 644 /usr/share/polkit-1/rules.d/50-libvirt-nopasswd.rules
-chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub
+chmod 644 /usr/share/my-bluefin/config.env.default /etc/my-bluefin/config.env /usr/share/my-bluefin/templates/*.rules /usr/share/polkit-1/actions/io.github.myfurina.mybluefin.policy 2>/dev/null || true
+chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub /usr/bin/my-bluefin-center
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
-chmod 644 /usr/share/ublue-os/grub2/user.cfg 2>/dev/null || true
-chmod 644 /usr/share/ublue-os/just/60-custom.just /usr/share/applications/*.desktop 2>/dev/null || true
-chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/10-rust-mirror.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
+chmod 644 /usr/share/ublue-os/grub2/user.cfg /usr/share/applications/*.desktop 2>/dev/null || true
+chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/environment.d/10-rust-mirror.conf /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
 
-chmod 644 /usr/lib/udev/rules.d/*.rules /usr/share/sunshine/apps.json /usr/share/icons/hicolor/*/*/*.png /usr/share/fonts/NotoSansSC-Mega/*.ttf 2>/dev/null || true
+chmod 644 /usr/share/sunshine/apps.json /usr/share/icons/hicolor/*/*/*.png /usr/share/fonts/NotoSansSC-Mega/*.ttf 2>/dev/null || true
 fc-cache -f /usr/share/fonts/NotoSansSC-Mega 2>/dev/null || true
 ln -sf /usr/libexec/my-bluefin/sunshine-privacy-screen /usr/bin/sunshine-privacy-screen
+ln -sf /usr/libexec/my-bluefin/my-bluefin-ctl /usr/bin/my-bluefin-ctl
 chmod 755 /usr/share/ublue-os/user-setup.hooks.d/*.sh 2>/dev/null || true
 
 # 为原生 Sunshine 固化 KMS 抓屏特权 (CAP_SYS_ADMIN) 并建立 sunshine.service 兼容别名软链接

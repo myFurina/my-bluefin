@@ -48,8 +48,8 @@ modules:
         # --- Android APK 本地构建底座 (Fedora 默认 LTS OpenJDK) ---
         - java-devel                            # Fedora 虚拟包名（自动解析为当前默认 LTS OpenJDK 开发套件）
 
-  # 2. 注入系统级静态配置文件（从 files/system/ 直接映射至镜像根目录 /）
-  # 包含：系统环境配置、Brewfile、Systemd 服务与预设、Polkit 规则、Flatpak 覆盖及首登钩子
+  # 2. 注入系统级静态配置文件与动态配置模板（从 files/system/ 直接映射至镜像根目录 /）
+  # 包含：config.env 默认配置与模板、Polkit 策略、GUI 控制台入口、镜像源与首登初始化单元
   - type: files
     files:
       - source: system
@@ -83,18 +83,13 @@ modules:
     scripts:
       - finalize-system.sh
 
-  # 6. 原生声明式 Systemd 服务管理（仅管理本仓库增量单元；上游已默认启用的 tailscaled/ublue-user-setup/brew-preinstall 不重复声明）
+  # 6. 原生声明式 Systemd 服务管理（动态特征开关由 my-bluefin-firstboot 与 my-bluefin-ctl 在运行时按 config.env 托管）
   - type: systemd
     system:
       enabled:
+        - my-bluefin-firstboot.service
         - flatpak-ustc-mirror.service
         - flatpak-ustc-mirror.timer
-        - grub-user-cfg.service
-        - virtqemud.socket
-        - virtnetworkd.socket
-        - virtlogd.socket
-        - virtnodedevd.socket
-        - virtstoraged.socket
       disabled:
         - brew-update.timer
         - brew-upgrade.timer

@@ -16,6 +16,31 @@ import yaml
 CONFIG_PATH = "/usr/share/bluebuild/default-flatpaks/configuration.yaml"
 PROVISIONED_PATH = "/var/lib/flatpak/.default-flatpaks-provisioned.list"
 LEGACY_FLAG_PATH = "/var/lib/flatpak/.default-flatpaks-installed"
+MY_BLUEFIN_CFG = "/etc/my-bluefin/config.env"
+DEFAULT_FLATHUB_MIRROR = "https://ipv4.mirrors.ustc.edu.cn/flathub"
+
+
+def load_flathub_mirror_cfg():
+    enable = True
+    url = DEFAULT_FLATHUB_MIRROR
+    if not os.path.isfile(MY_BLUEFIN_CFG):
+        return enable, url
+    try:
+        with open(MY_BLUEFIN_CFG, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("\"'")
+                if k == "FLATHUB_MIRROR_ENABLE":
+                    enable = v.lower() == "true"
+                elif k == "FLATHUB_MIRROR_URL" and v.startswith(("https://", "http://")):
+                    url = v.rstrip("/")
+    except OSError:
+        pass
+    return enable, url
 
 def notify_user(title, body):
     try:
@@ -117,9 +142,11 @@ def install_app_with_fallback(repo_name, app, timeout_sec=180):
         print(f"[error] {app} 官方源安装超时", file=sys.stderr)
         success = False
     finally:
-        # 恢复镜像加速配置
-        subprocess.run(["ostree", "config", "--repo=/var/lib/flatpak/repo", "set",
-                        f'remote "{repo_name}".contenturl', "https://ipv4.mirrors.ustc.edu.cn/flathub"], check=False)
+        # 仅在启用镜像加速时恢复镜像配置
+        mirror_enable, mirror_url = load_flathub_mirror_cfg()
+        if mirror_enable:
+            subprocess.run(["ostree", "config", "--repo=/var/lib/flatpak/repo", "set",
+                            f'remote "{repo_name}".contenturl', mirror_url], check=False)
 
     return success
 

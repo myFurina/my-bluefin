@@ -28,8 +28,8 @@ except Exception:
 ' 2>/dev/null || true)
 
 if [ -z "${RELEASE_INFO}" ]; then
-    echo "==> 警告: 无法解析 Antigravity 最新发布版本，跳过在线下载。"
-    exit 0
+    echo "==> 错误: 无法解析 Antigravity 最新发布版本，终止构建。" >&2
+    exit 1
 fi
 
 DOWNLOAD_URL="https://storage.googleapis.com/antigravity-public/antigravity-hub/${RELEASE_INFO}/linux-x64/Antigravity.tar.gz"
@@ -41,6 +41,10 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 TMP_TAR="${TMP_DIR}/Antigravity.tar.gz"
 
 curl -sfSL --connect-timeout 15 --retry 3 "${DOWNLOAD_URL}" -o "${TMP_TAR}"
+if [ ! -s "${TMP_TAR}" ]; then
+    echo "==> 错误: 下载的 Antigravity 压缩包为空: ${TMP_TAR}" >&2
+    exit 1
+fi
 tar -xzf "${TMP_TAR}" -C "${INSTALL_DIR}" --strip-components=1
 
 chmod 755 "${INSTALL_DIR}/antigravity"

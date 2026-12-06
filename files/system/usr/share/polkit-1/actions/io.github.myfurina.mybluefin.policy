@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>my-bluefin</vendor>
+  <vendor_url>https://github.com/myfurina/my-bluefin</vendor_url>
+
+  <action id="io.github.myfurina.mybluefin.ctl">
+    <description>Apply my-bluefin system configuration</description>
+    <description xml:lang="zh_CN">应用 my-bluefin 系统级动态配置</description>
+    <message>Authentication is required to modify my-bluefin system settings and services.</message>
+    <message xml:lang="zh_CN">需要管理员权限以修改 my-bluefin 系统级配置与服务状态。</message>
+    <icon_name>preferences-system-symbolic</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/my-bluefin/my-bluefin-ctl</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

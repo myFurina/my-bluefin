@@ -35,29 +35,52 @@ fi
 conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/sunshine"
 conf_file="${conf_dir}/sunshine.conf"
 ts_ip=""
+CFG_FILE="/etc/my-bluefin/config.env"
+
+read_stealth_flag() {
+    local val="true"
+    if [ -f "$CFG_FILE" ]; then
+        local raw=""
+        raw=$(grep -E '^[[:space:]]*SUNSHINE_STEALTH_TAILSCALE=' "$CFG_FILE" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
+        [ -n "$raw" ] && val=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')
+    fi
+    echo "$val"
+}
+
+SUNSHINE_STEALTH=$(read_stealth_flag)
 
 ensure_sunshine_config() {
-    # 1. 严格检查 Tailscale 活跃连接（校园网隐身安全红线）
-    if ! tailscale status &>/dev/null || tailscale status 2>/dev/null | grep -qi "stopped"; then
-        notify_desktop "critical" "$APP_TITLE" "⚠️ 未检测到 Tailscale 活跃连接！\n为确保校园网完全隐身，已阻止启动。请先运行 'tailscale up' 连接。"
-        return 1
-    fi
+    if [ "$SUNSHINE_STEALTH" = "true" ]; then
+        # 1. 严格检查 Tailscale 活跃连接（校园网隐身安全红线，单次调用判定）
+        local ts_status=""
+        if ! ts_status=$(tailscale status 2>&1) || grep -qi "stopped" <<< "$ts_status"; then
+            notify_desktop "critical" "$APP_TITLE" "⚠️ 未检测到 Tailscale 活跃连接！\n为确保校园网完全隐身，已阻止启动。请先运行 'tailscale up' 连接。"
+            return 1
+        fi
 
-    ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
-    if [ -z "$ts_ip" ]; then
-        notify_desktop "critical" "$APP_TITLE" "⚠️ 未获取到有效 Tailscale IPv4 地址！\n请检查 Tailscale 登录与连接状态。"
-        return 1
+        ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+        if [ -z "$ts_ip" ]; then
+            notify_desktop "critical" "$APP_TITLE" "⚠️ 未获取到有效 Tailscale IPv4 地址！\n请检查 Tailscale 登录与连接状态。"
+            return 1
+        fi
+    else
+        ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
     fi
 
     # 2. 幂等更新 sunshine.conf 配置
     mkdir -p "$conf_dir"
     [ ! -f "$conf_file" ] && touch "$conf_file"
 
-    # 动态绑定 Tailscale IP（物理校园网 0 端口监听）
-    if grep -q "^[[:space:]]*bind_address" "$conf_file"; then
-        sed -i "s|^[[:space:]]*bind_address.*|bind_address = ${ts_ip}|" "$conf_file"
+    if [ "$SUNSHINE_STEALTH" = "true" ]; then
+        # 动态绑定 Tailscale IP（物理校园网 0 端口监听）
+        if grep -q "^[[:space:]]*bind_address" "$conf_file"; then
+            sed -i "s|^[[:space:]]*bind_address.*|bind_address = ${ts_ip}|" "$conf_file"
+        else
+            echo "bind_address = ${ts_ip}" >> "$conf_file"
+        fi
     else
-        echo "bind_address = ${ts_ip}" >> "$conf_file"
+        # 非隐身模式下移除 bind_address 限制，允许局域网正常监听
+        sed -i '/^[[:space:]]*bind_address/d' "$conf_file"
     fi
 
     # 仅在未配置编码器时默认写入稳定的 VA-API 硬件编码（尊重用户在 Web UI 中手动切换 nvenc 等选择）
@@ -66,7 +89,10 @@ ensure_sunshine_config() {
     fi
 
     # 动态写入 CSRF 受信来源（解决跨网段访问 Web 控制台提交表单报 403 CSRF Protection Error）
-    local origins="https://${ts_ip}:47990,https://localhost:47990"
+    local origins="https://localhost:47990"
+    if [ -n "$ts_ip" ]; then
+        origins="https://${ts_ip}:47990,https://localhost:47990"
+    fi
     if grep -q "^[[:space:]]*csrf_allowed_origins" "$conf_file"; then
         sed -i "s|^[[:space:]]*csrf_allowed_origins.*|csrf_allowed_origins = ${origins}|" "$conf_file"
     else
@@ -143,12 +169,13 @@ case "$action" in
         ;;
     "open-webui"|"web"|"open")
         ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
-        if [ -z "$ts_ip" ]; then
+        local target_host="${ts_ip:-localhost}"
+        if [ "$SUNSHINE_STEALTH" = "true" ] && [ -z "$ts_ip" ]; then
             notify_desktop "critical" "$APP_TITLE" "⚠️ 未检测到 Tailscale IP，无法打开远程控制台。"
             exit 1
         fi
-        notify_desktop "normal" "$APP_TITLE" "🌐 正在打开 Web 管理控制台 (https://${ts_ip}:47990)..."
-        open_web_ui "$ts_ip"
+        notify_desktop "normal" "$APP_TITLE" "🌐 正在打开 Web 管理控制台 (https://${target_host}:47990)..."
+        open_web_ui "$target_host"
         ;;
     "screen")
         exec /usr/libexec/my-bluefin/sunshine-privacy-screen toggle
@@ -156,13 +183,18 @@ case "$action" in
     "start"|"toggle"|*)
         if systemctl --user is-active --quiet "$svc"; then
             ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+            local target_host="${ts_ip:-localhost}"
             if [ "$action" = "toggle" ]; then
-                echo "🟢 Sunshine 正在运行中（校园网完全隐身模式）"
-                [ -n "$ts_ip" ] && echo "🌐 控制台地址: https://${ts_ip}:47990"
-                echo "💡 提示: 若要停止服务，可运行 'ujust sunshine stop'"
+                if [ "$SUNSHINE_STEALTH" = "true" ]; then
+                    echo "🟢 Sunshine 正在运行中（校园网完全隐身模式）"
+                else
+                    echo "🟢 Sunshine 正在运行中（标准网络模式）"
+                fi
+                echo "🌐 控制台地址: https://${target_host}:47990"
+                echo "💡 提示: 若要停止服务，可运行 'my-bluefin-ctl sunshine stop'"
             else
-                notify_desktop "normal" "$APP_TITLE" "🟢 服务正在运行中（校园网隐身模式已生效）。\n正在打开 Web 控制台..."
-                open_web_ui "${ts_ip:-localhost}"
+                notify_desktop "normal" "$APP_TITLE" "🟢 服务正在运行中。\n正在打开 Web 控制台..."
+                open_web_ui "$target_host"
             fi
         else
             if ! ensure_sunshine_config; then
@@ -170,10 +202,15 @@ case "$action" in
             fi
             systemctl --user start "$svc"
             if wait_service_active; then
-                notify_desktop "normal" "$APP_TITLE" "✅ 服务启动成功！\n已绑定 Tailscale (${ts_ip})，校园网隐身生效。\n🌐 Web 控制台: https://${ts_ip}:47990"
-                open_web_ui "$ts_ip"
+                local target_host="${ts_ip:-localhost}"
+                if [ "$SUNSHINE_STEALTH" = "true" ]; then
+                    notify_desktop "normal" "$APP_TITLE" "✅ 服务启动成功！\n已绑定 Tailscale (${target_host})，校园网隐身生效。\n🌐 Web 控制台: https://${target_host}:47990"
+                else
+                    notify_desktop "normal" "$APP_TITLE" "✅ 服务启动成功（标准网络模式）！\n🌐 Web 控制台: https://${target_host}:47990"
+                fi
+                open_web_ui "$target_host"
             else
-                notify_desktop "critical" "$APP_TITLE - 启动失败" "❌ Sunshine 服务未能就绪，请在终端运行 'ujust sunshine logs' 排查详情。"
+                notify_desktop "critical" "$APP_TITLE - 启动失败" "❌ Sunshine 服务未能就绪，请在终端运行 'my-bluefin-ctl sunshine logs' 排查详情。"
                 exit 1
             fi
         fi
