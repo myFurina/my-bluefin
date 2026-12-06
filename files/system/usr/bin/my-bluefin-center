@@ -38,6 +38,16 @@ GRUB_DEFAULT_LABELS = (
     "Bluefin Linux (默认)",
     "Windows Boot Manager",
 )
+VDISP_PRESETS = (
+    ("自定义参数", None),
+    ("1920×1080 @ 60Hz (1080p 标准)", (1920, 1080, 60)),
+    ("1920×1080 @ 120Hz (1080p 高刷)", (1920, 1080, 120)),
+    ("2560×1440 @ 60Hz (2K 标准)", (2560, 1440, 60)),
+    ("2560×1440 @ 120Hz (2K 高刷)", (2560, 1440, 120)),
+    ("2400×1080 @ 120Hz (手机 20:9 满屏)", (2400, 1080, 120)),
+    ("2560×1600 @ 120Hz (平板 16:10 高刷)", (2560, 1600, 120)),
+    ("3840×2160 @ 60Hz (4K 标准)", (3840, 2160, 60)),
+)
 
 
 def resolve_ctl() -> str:
@@ -141,7 +151,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
 
         grp_udev = Adw.PreferencesGroup(title="硬件设备规则 (udev)")
         self.sw_android = Adw.SwitchRow(title="Android ADB / Fastboot 设备规则")
-        self.sw_sunshine_udev = Adw.SwitchRow(title="Sunshine 虚拟输入 (uinput) 规则")
+        self.sw_sunshine_udev = Adw.SwitchRow(title="Sunshine 虚拟屏与背光 udev 规则")
         grp_udev.add(self.sw_android)
         grp_udev.add(self.sw_sunshine_udev)
         page.add(grp_udev)
@@ -220,6 +230,34 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self.sw_sunshine_stealth = Adw.SwitchRow(title="校园网隐身模式（仅绑定 Tailscale IP）")
         self.sw_virtual_display = Adw.SwitchRow(title="启用原生虚拟显示器防窥 (免硬件)")
         self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动选核显空闲口，或填 DP-1 / HDMI-A-1）")
+
+        self.cmb_vdisp_preset = Adw.ComboRow(
+            title="虚拟屏分辨率快捷预设",
+            subtitle="选择预设自动填充下方宽高与帧率，或直接微调具体数值（最大支持 655 MHz 像素时钟）",
+            model=Gtk.StringList.new([label for label, _spec in VDISP_PRESETS]),
+        )
+        self.cmb_vdisp_preset.connect("notify::selected", self._on_vdisp_preset_selected)
+
+        self.spn_vdisp_width = Adw.SpinRow.new_with_range(640, 3840, 8)
+        self.spn_vdisp_width.set_title("虚拟屏宽度 (px)")
+        self.spn_vdisp_width.set_subtitle("需为 8 的倍数（如 1920、2400、2560、3840）")
+        self.spn_vdisp_width.connect("notify::value", self._on_vdisp_manual_changed)
+
+        self.spn_vdisp_height = Adw.SpinRow.new_with_range(480, 2160, 2)
+        self.spn_vdisp_height.set_title("虚拟屏高度 (px)")
+        self.spn_vdisp_height.set_subtitle("需为偶数（如 1080、1440、1600、2160）")
+        self.spn_vdisp_height.connect("notify::value", self._on_vdisp_manual_changed)
+
+        self.spn_vdisp_fps = Adw.SpinRow.new_with_range(30, 240, 1)
+        self.spn_vdisp_fps.set_title("虚拟屏刷新率 (Hz)")
+        self.spn_vdisp_fps.set_subtitle("例如 60 / 90 / 120 / 144（过高分辨率+高帧率会受 655 MHz 上限约束）")
+        self.spn_vdisp_fps.connect("notify::value", self._on_vdisp_manual_changed)
+
+        self.spn_vdisp_scale = Adw.SpinRow.new_with_range(1.0, 3.0, 0.25)
+        self.spn_vdisp_scale.set_digits(2)
+        self.spn_vdisp_scale.set_title("虚拟屏桌面缩放倍率")
+        self.spn_vdisp_scale.set_subtitle("手机/平板高分串流可调至 1.25 ~ 2.0 提升字体清晰度")
+
         self.spn_privacy_interval = Adw.SpinRow.new_with_range(0.1, 10.0, 0.1)
         self.spn_privacy_interval.set_digits(1)
         self.spn_privacy_interval.set_title("隐私屏亮度守护轮询间隔 (秒)")
@@ -237,11 +275,19 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             box_sun.append(btn)
         self.row_sunshine_ctrl.add_suffix(box_sun)
 
-        grp_sunshine.add(self.sw_sunshine_stealth)
-        grp_sunshine.add(self.sw_virtual_display)
-        grp_sunshine.add(self.ent_virtual_connector)
-        grp_sunshine.add(self.spn_privacy_interval)
-        grp_sunshine.add(self.row_sunshine_ctrl)
+        for w in (
+            self.sw_sunshine_stealth,
+            self.sw_virtual_display,
+            self.ent_virtual_connector,
+            self.cmb_vdisp_preset,
+            self.spn_vdisp_width,
+            self.spn_vdisp_height,
+            self.spn_vdisp_fps,
+            self.spn_vdisp_scale,
+            self.spn_privacy_interval,
+            self.row_sunshine_ctrl,
+        ):
+            grp_sunshine.add(w)
         page.add(grp_sunshine)
 
         grp_maint = Adw.PreferencesGroup(title="系统维护与个人配置同步")
@@ -298,7 +344,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             )
             self.sw_sunshine_udev.set_active(cfg.get("SUNSHINE_UDEV_ENABLE") == "true")
             self.sw_sunshine_udev.set_subtitle(
-                "已启用 (/etc/udev/rules.d/60-sunshine.rules)" if sys_info.get("sunshine_udev_installed") else "未安装规则文件"
+                "已启用 (/etc/udev/rules.d/65-my-bluefin-sunshine.rules)" if sys_info.get("sunshine_udev_installed") else "未安装规则文件"
             )
 
             mode = cfg.get("DUALBOOT_GRUB_ENABLE", "auto")
@@ -348,6 +394,22 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             v_det = sys_info.get("virtual_display_detected") or "无空闲接口"
             self.sw_virtual_display.set_subtitle(f"探测接口: {v_det} · edid_firmware: {v_edid}")
             self.ent_virtual_connector.set_text(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "auto"))
+
+            try:
+                vw = int(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_WIDTH", "1920"))
+                vh = int(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_HEIGHT", "1080"))
+                vfps = int(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_FPS", "60"))
+            except ValueError:
+                vw, vh, vfps = 1920, 1080, 60
+            self.spn_vdisp_width.set_value(vw)
+            self.spn_vdisp_height.set_value(vh)
+            self.spn_vdisp_fps.set_value(vfps)
+            self._sync_vdisp_preset_combo(vw, vh, vfps)
+
+            try:
+                self.spn_vdisp_scale.set_value(float(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_SCALE", "1.0")))
+            except ValueError:
+                self.spn_vdisp_scale.set_value(1.0)
 
             try:
                 self.spn_privacy_interval.set_value(float(cfg.get("SUNSHINE_PRIVACY_GUARD_INTERVAL", "0.5")))
@@ -424,11 +486,54 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         order = ",".join(str(entry["id"]) for entry in self._efi_entries)
         self.run_privileged_action(["set-efi-order", order], f"UEFI 启动顺序已保存 ({order})")
 
+    def _sync_vdisp_preset_combo(self, width: int, height: int, fps: int) -> None:
+        target = (width, height, fps)
+        matched = 0
+        for idx, (_label, spec) in enumerate(VDISP_PRESETS):
+            if spec == target:
+                matched = idx
+                break
+        self.cmb_vdisp_preset.set_selected(matched)
+
+    def _on_vdisp_preset_selected(self, combo: Adw.ComboRow, _pspec) -> None:
+        if self._suppress_dirty:
+            return
+        idx = combo.get_selected()
+        if not (0 <= idx < len(VDISP_PRESETS)):
+            return
+        spec = VDISP_PRESETS[idx][1]
+        if spec is None:
+            return
+        w, h, fps = spec
+        self._suppress_dirty = True
+        try:
+            self.spn_vdisp_width.set_value(w)
+            self.spn_vdisp_height.set_value(h)
+            self.spn_vdisp_fps.set_value(fps)
+        finally:
+            self._suppress_dirty = False
+
+    def _on_vdisp_manual_changed(self, _spin: Adw.SpinRow, _pspec) -> None:
+        if self._suppress_dirty:
+            return
+        self._suppress_dirty = True
+        try:
+            self._sync_vdisp_preset_combo(
+                int(self.spn_vdisp_width.get_value()),
+                int(self.spn_vdisp_height.get_value()),
+                int(self.spn_vdisp_fps.get_value()),
+            )
+        finally:
+            self._suppress_dirty = False
+
     def _collect_config_text(self) -> str:
         idx = self.cmb_grub.get_selected()
         grub_mode = DUALBOOT_MODES[idx] if 0 <= idx < len(DUALBOOT_MODES) else "auto"
         def_idx = self.cmb_grub_default.get_selected()
         grub_default = GRUB_DEFAULT_MODES[def_idx] if 0 <= def_idx < len(GRUB_DEFAULT_MODES) else "linux"
+        scale_val = f"{self.spn_vdisp_scale.get_value():.2f}".rstrip("0").rstrip(".") or "1"
+        if "." not in scale_val:
+            scale_val = f"{scale_val}.0"
         cfg = {
             "FLATHUB_MIRROR_ENABLE": "true" if self.sw_flathub.get_active() else "false",
             "FLATHUB_MIRROR_URL": self.ent_flathub_url.get_text().strip(),
@@ -443,6 +548,10 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             "SUNSHINE_PRIVACY_GUARD_INTERVAL": f"{self.spn_privacy_interval.get_value():.1f}",
             "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true" if self.sw_virtual_display.get_active() else "false",
             "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": self.ent_virtual_connector.get_text().strip() or "auto",
+            "SUNSHINE_VIRTUAL_DISPLAY_WIDTH": str(int(self.spn_vdisp_width.get_value())),
+            "SUNSHINE_VIRTUAL_DISPLAY_HEIGHT": str(int(self.spn_vdisp_height.get_value())),
+            "SUNSHINE_VIRTUAL_DISPLAY_FPS": str(int(self.spn_vdisp_fps.get_value())),
+            "SUNSHINE_VIRTUAL_DISPLAY_SCALE": scale_val,
             "DUALBOOT_GRUB_ENABLE": grub_mode,
             "DUALBOOT_GRUB_TIMEOUT": str(int(self.spn_grub_timeout.get_value())),
             "DUALBOOT_GRUB_DEFAULT": grub_default,
@@ -613,7 +722,7 @@ def run_self_test() -> int:
     """Verify my-bluefin-ctl status output and GUI class initialization."""
     data = fetch_status()
     assert "config" in data and "system" in data, "Invalid status payload"
-    assert len(data["config"]) == 18, f"Expected 18 keys, got {len(data['config'])}"
+    assert len(data["config"]) == 22, f"Expected 22 keys, got {len(data['config'])}"
     if Gtk.init_check() and Gdk.Display.get_default() is not None:
         Adw.init()
         app = MyBluefinApp()
