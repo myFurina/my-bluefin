@@ -1,7 +1,2 @@
 [Context]
-sockets=x11;
 filesystems=xdg-data/fonts:ro;xdg-config/fontconfig:ro;
-
-[Environment]
-GDK_BACKEND=x11
-LIBGL_ALWAYS_SOFTWARE=1

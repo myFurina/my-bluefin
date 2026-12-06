@@ -28,6 +28,7 @@ if [ -z "${CLASH_RPM}" ]; then
 fi
 
 echo "==> 检测到最新安装包: ${CLASH_RPM}"
+VER="${VER:-$(basename "${CLASH_RPM}")}"
 dnf install -y "${CLASH_RPM}"
 dnf clean all
 
