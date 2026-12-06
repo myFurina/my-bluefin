@@ -295,6 +295,7 @@ def main(argv):
         print(__doc__)
         return 0
     dry_run = "--dry-run" in argv or "-n" in argv
+    no_probe = "--no-probe" in argv
     if os.geteuid() != 0 and not dry_run:
         log("非 root，自动进入 dry-run")
         dry_run = True
@@ -304,6 +305,12 @@ def main(argv):
         log("==> 检测到 FLATHUB_MIRROR_ENABLE=false，清理 /etc/hosts 加速记录并恢复官方源直连")
         update_hosts(None, dry_run)
         configure_flatpak(dry_run, False, mirror_url)
+        log("==> 完成")
+        return 0
+
+    if no_probe:
+        log("==> 快速模式 (--no-probe)：跳过 Fastly 节点测速，仅同步 Flatpak 镜像配置")
+        configure_flatpak(dry_run, True, mirror_url)
         log("==> 完成")
         return 0
 

@@ -8,12 +8,12 @@ echo "==> 正在校准系统脚本权限、建立服务软链接并编译 GSetti
 chmod 644 /usr/share/my-bluefin/config.env.default /etc/my-bluefin/config.env /usr/share/my-bluefin/templates/*.rules /usr/share/polkit-1/actions/io.github.myfurina.mybluefin.policy 2>/dev/null || true
 chmod 755 /usr/bin/fcitx5-prestart-setup /usr/bin/optimize-flathub /usr/bin/my-bluefin-center
 chmod 755 /usr/libexec/my-bluefin/* 2>/dev/null || true
-chmod 644 /usr/share/ublue-os/grub2/user.cfg /usr/share/applications/*.desktop /usr/lib/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d/*.conf /usr/lib/firmware/edid/*.bin 2>/dev/null || true
+chmod 644 /usr/share/ublue-os/grub2/user.cfg /usr/share/applications/*.desktop /usr/lib/firmware/edid/*.bin 2>/dev/null || true
 chmod 644 /etc/homebrew/brew.env /etc/profile.d/90-rust-cargo.sh /etc/environment.d/10-rust-mirror.conf /usr/lib/environment.d/00-linuxbrew.conf /usr/lib/environment.d/20-android.conf /usr/lib/environment.d/99-input-method.conf /etc/ssh/ssh_config.d/99-libvirt-vms.conf /usr/lib/tmpfiles.d/libvirt-selinux-fix.conf /usr/lib/tmpfiles.d/my-flatpak-overrides.conf 2>/dev/null || true
 
-chmod 644 /usr/share/sunshine/apps.json /usr/share/icons/hicolor/*/*/*.png /usr/share/fonts/NotoSansSC-Mega/*.ttf 2>/dev/null || true
+chmod 644 /usr/share/icons/hicolor/*/*/*.png /usr/share/fonts/NotoSansSC-Mega/*.ttf 2>/dev/null || true
 fc-cache -f /usr/share/fonts/NotoSansSC-Mega 2>/dev/null || true
-ln -sf /usr/libexec/my-bluefin/sunshine-privacy-screen /usr/bin/sunshine-privacy-screen
+ln -sf /usr/libexec/my-bluefin/virtual-display /usr/bin/virtual-display
 ln -sf /usr/libexec/my-bluefin/my-bluefin-ctl /usr/bin/my-bluefin-ctl
 chmod 755 /usr/share/ublue-os/user-setup.hooks.d/*.sh 2>/dev/null || true
 

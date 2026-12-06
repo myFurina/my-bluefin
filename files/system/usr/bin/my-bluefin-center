@@ -39,6 +39,27 @@ GRUB_DEFAULT_LABELS = (
     "Windows Boot Manager",
 )
 
+USER_KEYS = {
+    "PODMAN_SOCKET_ENABLE",
+    "TAILSCALE_SYSTRAY_ENABLE",
+    "FCITX5_ENABLE",
+    "VIRTUAL_DISPLAY_SCALE",
+}
+SYSTEM_KEYS = {
+    "FLATHUB_MIRROR_ENABLE",
+    "FLATHUB_MIRROR_URL",
+    "HOMEBREW_MIRROR_BASE",
+    "RUSTUP_MIRROR_BASE",
+    "KVM_ENABLE",
+    "KVM_NOPASSWD_POLKIT",
+    "ANDROID_UDEV_ENABLE",
+    "VIRTUAL_DISPLAY_ENABLE",
+    "VIRTUAL_DISPLAY_CONNECTOR",
+    "DUALBOOT_GRUB_ENABLE",
+    "DUALBOOT_GRUB_TIMEOUT",
+    "DUALBOOT_GRUB_DEFAULT",
+}
+
 
 def resolve_ctl() -> str:
     """Resolve matching sibling my-bluefin-ctl (repo or installed /usr) with system fallback."""
@@ -126,29 +147,59 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self._build_toggles_page()
         self._build_mirrors_page()
         self._build_streaming_maintenance_page()
+        self._connect_change_signals()
+
+    def _connect_change_signals(self) -> None:
+        for sw in (
+            self.sw_podman,
+            self.sw_tailscale_tray,
+            self.sw_fcitx5,
+            self.sw_kvm,
+            self.sw_kvm_polkit,
+            self.sw_android,
+            self.sw_flathub,
+            self.sw_virtual_display,
+        ):
+            sw.connect("notify::active", self._on_any_setting_changed)
+        for cmb in (self.cmb_grub, self.cmb_grub_default):
+            cmb.connect("notify::selected", self._on_any_setting_changed)
+        for spn in (self.spn_grub_timeout, self.spn_vdisp_scale):
+            spn.connect("notify::value", self._on_any_setting_changed)
+        for ent in (self.ent_flathub_url, self.ent_brew, self.ent_rust, self.ent_virtual_connector):
+            ent.connect("changed", self._on_any_setting_changed)
+
+    def _on_any_setting_changed(self, *_args) -> None:
+        self._update_apply_button_state()
 
     def _build_toggles_page(self) -> None:
         page = Adw.PreferencesPage(title="功能开关", icon_name="preferences-system-symbolic")
 
-        grp_virt = Adw.PreferencesGroup(title="虚拟化与容器")
+        grp_desktop = Adw.PreferencesGroup(
+            title="用户级服务（免密，即时生效）",
+            description="仅修改当前用户的 systemd 服务并写入 ~/.config/my-bluefin/user.env，无需输入密码。",
+        )
+        self.sw_podman = Adw.SwitchRow(title="Podman 用户 API Socket")
+        self.sw_tailscale_tray = Adw.SwitchRow(title="Tailscale 桌面托盘图标")
+        self.sw_fcitx5 = Adw.SwitchRow(
+            title="Fcitx5 输入法用户级服务",
+            subtitle="兼容 GNOME 与 niri Wayland (input-method-v2 / text-input-v3)",
+        )
+        for row in (self.sw_podman, self.sw_tailscale_tray, self.sw_fcitx5):
+            grp_desktop.add(row)
+        page.add(grp_desktop)
+
+        grp_sys = Adw.PreferencesGroup(title="系统级虚拟化与硬件规则（需管理员权限）")
         self.sw_kvm = Adw.SwitchRow(title="KVM / Libvirt 虚拟化服务")
         self.sw_kvm_polkit = Adw.SwitchRow(
             title="wheel 组免密管理 Libvirt",
             subtitle="安装 Polkit 规则允许 wheel 用户免密连接系统级 QEMU",
         )
-        self.sw_podman = Adw.SwitchRow(title="Podman 用户 API Socket")
-        for row in (self.sw_kvm, self.sw_kvm_polkit, self.sw_podman):
-            grp_virt.add(row)
-        page.add(grp_virt)
-
-        grp_udev = Adw.PreferencesGroup(title="硬件设备规则 (udev)")
         self.sw_android = Adw.SwitchRow(title="Android ADB / Fastboot 设备规则")
-        self.sw_sunshine_udev = Adw.SwitchRow(title="Sunshine 虚拟屏与背光 udev 规则")
-        grp_udev.add(self.sw_android)
-        grp_udev.add(self.sw_sunshine_udev)
-        page.add(grp_udev)
+        for row in (self.sw_kvm, self.sw_kvm_polkit, self.sw_android):
+            grp_sys.add(row)
+        page.add(grp_sys)
 
-        grp_grub = Adw.PreferencesGroup(title="双系统 GRUB 引导")
+        grp_grub = Adw.PreferencesGroup(title="双系统 GRUB 引导（需管理员权限）")
         model = Gtk.StringList.new(list(DUALBOOT_LABELS))
         self.cmb_grub = Adw.ComboRow(title="Windows 双系统菜单同步", model=model)
         self.cmb_grub_default = Adw.ComboRow(
@@ -165,7 +216,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         page.add(grp_grub)
 
         self.grp_efi = Adw.PreferencesGroup(
-            title="UEFI 固件启动顺序 (BIOS BootOrder)",
+            title="UEFI 固件启动顺序（需管理员权限）",
             description="使用 ↑ / ↓ 调整各系统启动优先级并保存，或一键指定下一次重启单次引导。",
         )
         self.btn_save_efi_order = Gtk.Button(label="保存启动顺序", valign=Gtk.Align.CENTER)
@@ -174,27 +225,20 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self.grp_efi.set_header_suffix(self.btn_save_efi_order)
         page.add(self.grp_efi)
 
-        grp_desktop = Adw.PreferencesGroup(title="桌面与输入法 (用户级服务)")
-        self.sw_tailscale_tray = Adw.SwitchRow(title="Tailscale 桌面托盘图标")
-        self.sw_fcitx5 = Adw.SwitchRow(
-            title="Fcitx5 输入法用户级服务",
-            subtitle="兼容 GNOME 与 niri Wayland (input-method-v2 / text-input-v3)",
-        )
-        grp_desktop.add(self.sw_tailscale_tray)
-        grp_desktop.add(self.sw_fcitx5)
-        page.add(grp_desktop)
-
         self.view_stack.add_titled_with_icon(page, "toggles", "功能开关", "preferences-system-symbolic")
 
     def _build_mirrors_page(self) -> None:
         page = Adw.PreferencesPage(title="镜像与加速", icon_name="network-server-symbolic")
 
-        grp_flathub = Adw.PreferencesGroup(title="Flathub 应用商店加速")
+        grp_flathub = Adw.PreferencesGroup(
+            title="Flathub 应用商店加速（需管理员权限）",
+            description="点击「应用更改」仅即时切换镜像开关与地址，不做网络测速；如需测速请点击「立即测速」。",
+        )
         self.sw_flathub = Adw.SwitchRow(title="启用 Flathub 国内镜像与定时测速")
         self.ent_flathub_url = Adw.EntryRow(title="Flathub contenturl 镜像地址")
         self.row_flathub_now = Adw.ActionRow(
             title="立即探测 Fastly 最优节点并同步配置",
-            subtitle="更新 /etc/hosts 最优 IP 与 OSTree contenturl",
+            subtitle="更新 /etc/hosts 最优 IP 与 OSTree contenturl（约 5–15 秒）",
         )
         btn_opt = Gtk.Button(label="立即测速", valign=Gtk.Align.CENTER)
         btn_opt.connect("clicked", lambda _b: self.run_privileged_action(["optimize-flathub"], "Flathub 节点优化完成"))
@@ -205,7 +249,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         page.add(grp_flathub)
 
         grp_dev = Adw.PreferencesGroup(
-            title="开发工具链镜像",
+            title="开发工具链镜像（需管理员权限）",
             description="输入 mirror 根域名；留空或填写 official 可恢复官方上游源。",
         )
         self.ent_brew = Adw.EntryRow(title="Homebrew 镜像根地址")
@@ -217,52 +261,64 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self.view_stack.add_titled_with_icon(page, "mirrors", "镜像与加速", "network-server-symbolic")
 
     def _build_streaming_maintenance_page(self) -> None:
-        page = Adw.PreferencesPage(title="串流与维护", icon_name="applications-system-symbolic")
+        page = Adw.PreferencesPage(title="虚拟屏与维护", icon_name="applications-system-symbolic")
 
-        grp_sunshine = Adw.PreferencesGroup(title="Sunshine 游戏串流与隐私屏")
-        self.sw_sunshine_stealth = Adw.SwitchRow(title="校园网隐身模式（仅绑定 Tailscale IP）")
-        self.sw_virtual_display = Adw.SwitchRow(title="启用原生虚拟显示器防窥 (自动匹配 Moonlight)")
-        self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动选核显空闲口，或填 DP-1 / HDMI-A-1）")
+        grp_vdisp_user = Adw.PreferencesGroup(
+            title="虚拟显示器使用与缩放（免密）",
+            description="独立于任何串流软件，可直接用作扩展副屏或单屏防窥。Sunshine prep-cmd 示例：do 填 virtual-display solo，undo 填 virtual-display off --lock",
+        )
 
         self.spn_vdisp_scale = Adw.SpinRow.new_with_range(1.0, 3.0, 0.25)
         self.spn_vdisp_scale.set_digits(2)
         self.spn_vdisp_scale.set_title("虚拟屏桌面缩放倍率")
-        self.spn_vdisp_scale.set_subtitle("分辨率与帧率自动跟随 Moonlight 客户端（内置 1080p/2K/4K/16:10/20:9 多档位），此处仅调桌面缩放")
+        self.spn_vdisp_scale.set_subtitle("内置 1080p/2K/4K/16:10/20:9 多档位（通过 $SUNSHINE_CLIENT_* 自动匹配或命令行传参），此处仅调桌面缩放")
 
-        self.spn_privacy_interval = Adw.SpinRow.new_with_range(0.1, 10.0, 0.1)
-        self.spn_privacy_interval.set_digits(1)
-        self.spn_privacy_interval.set_title("隐私屏亮度守护轮询间隔 (秒)")
-        self.spn_privacy_interval.set_subtitle("虚拟屏不可用而回退背光防窥时的守护间隔（默认 0.5 秒）")
-
-        self.row_sunshine_ctrl = Adw.ActionRow(title="Sunshine 服务快捷控制")
-        box_sun = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
-        btn_start = Gtk.Button(label="启动 / 控制台")
-        btn_start.connect("clicked", lambda _b: self.run_user_action(["sunshine", "ui"], "已触发 Sunshine 启动"))
-        btn_stop = Gtk.Button(label="停止")
-        btn_stop.connect("clicked", lambda _b: self.run_user_action(["sunshine", "stop"], "已停止 Sunshine 服务"))
-        btn_priv = Gtk.Button(label="切换防窥屏")
-        btn_priv.connect("clicked", lambda _b: self.run_user_action(["sunshine", "screen"], "已切换隐私防窥屏"))
-        for btn in (btn_start, btn_stop, btn_priv):
-            box_sun.append(btn)
-        self.row_sunshine_ctrl.add_suffix(box_sun)
+        self.row_vdisp_ctrl = Adw.ActionRow(title="虚拟显示器快捷控制")
+        box_vdisp = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        btn_extend = Gtk.Button(label="扩展屏开启")
+        btn_extend.connect("clicked", lambda _b: self.run_user_action(["virtual-display", "on"], "已开启扩展虚拟屏"))
+        btn_solo = Gtk.Button(label="仅虚拟屏")
+        btn_solo.connect("clicked", lambda _b: self.run_user_action(["virtual-display", "solo"], "已切换至仅虚拟屏模式"))
+        btn_off = Gtk.Button(label="关闭恢复")
+        btn_off.connect("clicked", lambda _b: self.run_user_action(["virtual-display", "off"], "已关闭虚拟屏并恢复物理输出"))
+        for btn in (btn_extend, btn_solo, btn_off):
+            box_vdisp.append(btn)
+        self.row_vdisp_ctrl.add_suffix(box_vdisp)
 
         for w in (
-            self.sw_sunshine_stealth,
-            self.sw_virtual_display,
-            self.ent_virtual_connector,
             self.spn_vdisp_scale,
-            self.spn_privacy_interval,
-            self.row_sunshine_ctrl,
+            self.row_vdisp_ctrl,
         ):
-            grp_sunshine.add(w)
-        page.add(grp_sunshine)
+            grp_vdisp_user.add(w)
+        page.add(grp_vdisp_user)
 
-        grp_maint = Adw.PreferencesGroup(title="系统维护与个人配置同步")
+        grp_vdisp_sys = Adw.PreferencesGroup(
+            title="虚拟显示器驱动参数（需管理员权限）",
+            description="同步 DRM udev 权限规则、/etc/tmpfiles.d 与内核 drm.edid_firmware 参数。",
+        )
+        self.sw_virtual_display = Adw.SwitchRow(title="启用原生内核虚拟显示器 (EDID + DRM 权限)")
+        self.ent_virtual_connector = Adw.EntryRow(title="虚拟显示器接口（auto 自动选核显空闲口，或填 DP-1 / HDMI-A-1）")
+        grp_vdisp_sys.add(self.sw_virtual_display)
+        grp_vdisp_sys.add(self.ent_virtual_connector)
+        page.add(grp_vdisp_sys)
+
+        grp_dotfiles = Adw.PreferencesGroup(title="个人配置同步（免密）")
+        dotfiles_items = (
+            ("拉取并应用 Dotfiles", "运行 chezmoi update --apply 同步云端配置", ["dotfiles-sync"], True),
+            ("备份并推送 Dotfiles", "导出 dconf 设置并通过 chezmoi 提交推送", ["dotfiles-backup"], True),
+        )
+        for title, subtitle, subcmd, pause in dotfiles_items:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            btn = Gtk.Button(label="在终端运行", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b, c=subcmd, p=pause: self.launch_in_terminal(c, p))
+            row.add_suffix(btn)
+            grp_dotfiles.add(row)
+        page.add(grp_dotfiles)
+
+        grp_maint = Adw.PreferencesGroup(title="系统级维护工具（需管理员权限）")
         maint_items = (
             ("系统快照时光机", "创建、浏览或回滚 Btrfs 系统与数据快照", ["snapshot"], False),
             ("系统出厂自愈与还原", "重置桌面配置、输入法及系统预设 Flatpak", ["reset-system"], False),
-            ("拉取并应用 Dotfiles", "运行 chezmoi update --apply 同步云端配置", ["dotfiles-sync"], True),
-            ("备份并推送 Dotfiles", "导出 dconf 设置并通过 chezmoi 提交推送", ["dotfiles-backup"], True),
         )
         for title, subtitle, subcmd, pause in maint_items:
             row = Adw.ActionRow(title=title, subtitle=subtitle)
@@ -272,7 +328,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             grp_maint.add(row)
         page.add(grp_maint)
 
-        self.view_stack.add_titled_with_icon(page, "maint", "串流与维护", "applications-system-symbolic")
+        self.view_stack.add_titled_with_icon(page, "maint", "虚拟屏与维护", "applications-system-symbolic")
 
     def show_toast(self, message: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(message))
@@ -309,10 +365,6 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             self.sw_android.set_active(cfg.get("ANDROID_UDEV_ENABLE") == "true")
             self.sw_android.set_subtitle(
                 "已启用 (/etc/udev/rules.d/51-android.rules)" if sys_info.get("android_udev_installed") else "未安装规则文件"
-            )
-            self.sw_sunshine_udev.set_active(cfg.get("SUNSHINE_UDEV_ENABLE") == "true")
-            self.sw_sunshine_udev.set_subtitle(
-                "已启用 (/etc/udev/rules.d/65-my-bluefin-sunshine.rules)" if sys_info.get("sunshine_udev_installed") else "未安装规则文件"
             )
 
             mode = cfg.get("DUALBOOT_GRUB_ENABLE", "auto")
@@ -352,28 +404,24 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             self.ent_brew.set_text(cfg.get("HOMEBREW_MIRROR_BASE", ""))
             self.ent_rust.set_text(cfg.get("RUSTUP_MIRROR_BASE", ""))
 
-            self.sw_sunshine_stealth.set_active(cfg.get("SUNSHINE_STEALTH_TAILSCALE") == "true")
             ts_ip = usr_info.get("tailscale_ip") or "未连接"
-            sun_txt = "运行中" if usr_info.get("sunshine_active") else "未运行"
-            self.sw_sunshine_stealth.set_subtitle(f"Tailscale IP: {ts_ip} · Sunshine 状态: {sun_txt}")
+            vdisp_state = "激活中" if usr_info.get("virtual_display_active") else "待命"
+            self.row_vdisp_ctrl.set_subtitle(f"当前状态: {vdisp_state} · Tailscale IP: {ts_ip}")
 
-            self.sw_virtual_display.set_active(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_ENABLE") == "true")
+            self.sw_virtual_display.set_active(cfg.get("VIRTUAL_DISPLAY_ENABLE") == "true")
             v_edid = sys_info.get("virtual_display_edid") or "未加载 EDID"
             v_det = sys_info.get("virtual_display_detected") or "无空闲接口"
-            self.sw_virtual_display.set_subtitle(f"探测接口: {v_det} · edid_firmware: {v_edid}")
-            self.ent_virtual_connector.set_text(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "auto"))
+            udev_txt = "DRM 规则已安装" if sys_info.get("virtual_display_udev_installed") else "DRM 规则未安装"
+            self.sw_virtual_display.set_subtitle(f"探测接口: {v_det} · {udev_txt} · edid_firmware: {v_edid}")
+            self.ent_virtual_connector.set_text(cfg.get("VIRTUAL_DISPLAY_CONNECTOR", "auto"))
 
             try:
-                self.spn_vdisp_scale.set_value(float(cfg.get("SUNSHINE_VIRTUAL_DISPLAY_SCALE", "1.0")))
+                self.spn_vdisp_scale.set_value(float(cfg.get("VIRTUAL_DISPLAY_SCALE", "1.0")))
             except ValueError:
                 self.spn_vdisp_scale.set_value(1.0)
-
-            try:
-                self.spn_privacy_interval.set_value(float(cfg.get("SUNSHINE_PRIVACY_GUARD_INTERVAL", "0.5")))
-            except ValueError:
-                self.spn_privacy_interval.set_value(0.5)
         finally:
             self._suppress_dirty = False
+        self._update_apply_button_state()
 
     def _rebuild_efi_rows(self) -> None:
         for row in self._efi_rows:
@@ -451,36 +499,66 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             self.spn_grub_timeout.set_value(5)
             self.show_toast("默认设为 Windows 时至少需要 3 秒菜单，已自动设为 5 秒")
 
-    def _collect_config_text(self) -> str:
+    @staticmethod
+    def _normalize_optional_mirror(raw: str) -> str:
+        val = raw.strip()
+        if val.lower() in {"", "official"}:
+            return "" if val == "" else "official"
+        return val.rstrip("/")
+
+    def _collect_config(self) -> dict[str, str]:
         idx = self.cmb_grub.get_selected()
         grub_mode = DUALBOOT_MODES[idx] if 0 <= idx < len(DUALBOOT_MODES) else "auto"
         def_idx = self.cmb_grub_default.get_selected()
         grub_default = GRUB_DEFAULT_MODES[def_idx] if 0 <= def_idx < len(GRUB_DEFAULT_MODES) else "linux"
-        scale_val = f"{self.spn_vdisp_scale.get_value():.2f}".rstrip("0").rstrip(".") or "1"
+        scale_val = f"{self.spn_vdisp_scale.get_value():.2f}".rstrip("0").rstrip(".")
         if "." not in scale_val:
             scale_val = f"{scale_val}.0"
-        cfg = {
+        conn_raw = self.ent_virtual_connector.get_text().strip() or "auto"
+        conn_val = "auto" if conn_raw.lower() == "auto" else conn_raw
+        return {
             "FLATHUB_MIRROR_ENABLE": "true" if self.sw_flathub.get_active() else "false",
-            "FLATHUB_MIRROR_URL": self.ent_flathub_url.get_text().strip(),
-            "HOMEBREW_MIRROR_BASE": self.ent_brew.get_text().strip(),
-            "RUSTUP_MIRROR_BASE": self.ent_rust.get_text().strip(),
+            "FLATHUB_MIRROR_URL": self.ent_flathub_url.get_text().strip().rstrip("/"),
+            "HOMEBREW_MIRROR_BASE": self._normalize_optional_mirror(self.ent_brew.get_text()),
+            "RUSTUP_MIRROR_BASE": self._normalize_optional_mirror(self.ent_rust.get_text()),
             "KVM_ENABLE": "true" if self.sw_kvm.get_active() else "false",
             "KVM_NOPASSWD_POLKIT": "true" if self.sw_kvm_polkit.get_active() else "false",
             "PODMAN_SOCKET_ENABLE": "true" if self.sw_podman.get_active() else "false",
             "ANDROID_UDEV_ENABLE": "true" if self.sw_android.get_active() else "false",
-            "SUNSHINE_UDEV_ENABLE": "true" if self.sw_sunshine_udev.get_active() else "false",
-            "SUNSHINE_STEALTH_TAILSCALE": "true" if self.sw_sunshine_stealth.get_active() else "false",
-            "SUNSHINE_PRIVACY_GUARD_INTERVAL": f"{self.spn_privacy_interval.get_value():.1f}",
-            "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true" if self.sw_virtual_display.get_active() else "false",
-            "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": self.ent_virtual_connector.get_text().strip() or "auto",
-            "SUNSHINE_VIRTUAL_DISPLAY_SCALE": scale_val,
+            "VIRTUAL_DISPLAY_ENABLE": "true" if self.sw_virtual_display.get_active() else "false",
+            "VIRTUAL_DISPLAY_CONNECTOR": conn_val,
+            "VIRTUAL_DISPLAY_SCALE": scale_val,
             "DUALBOOT_GRUB_ENABLE": grub_mode,
-            "DUALBOOT_GRUB_TIMEOUT": str(int(self.spn_grub_timeout.get_value())),
+            "DUALBOOT_GRUB_TIMEOUT": str(int(round(self.spn_grub_timeout.get_value()))),
             "DUALBOOT_GRUB_DEFAULT": grub_default,
             "TAILSCALE_SYSTRAY_ENABLE": "true" if self.sw_tailscale_tray.get_active() else "false",
             "FCITX5_ENABLE": "true" if self.sw_fcitx5.get_active() else "false",
         }
-        return "\n".join(f"{k}={v}" for k, v in cfg.items()) + "\n"
+
+    def _compute_changes(self) -> tuple[dict[str, str], dict[str, str]]:
+        cur = self._state.get("config", {})
+        want = self._collect_config()
+        sys_diff: dict[str, str] = {}
+        usr_diff: dict[str, str] = {}
+        for k, v in want.items():
+            if cur.get(k) == v:
+                continue
+            if k in USER_KEYS:
+                usr_diff[k] = v
+            elif k in SYSTEM_KEYS:
+                sys_diff[k] = v
+        return sys_diff, usr_diff
+
+    def _update_apply_button_state(self) -> None:
+        if self._suppress_dirty or not self._loaded_ok:
+            return
+        sys_diff, usr_diff = self._compute_changes()
+        if sys_diff:
+            self.apply_btn.set_label("应用更改 (需授权)")
+        elif usr_diff:
+            self.apply_btn.set_label("应用更改 (免密)")
+        else:
+            self.apply_btn.set_label("应用更改")
 
     def refresh_status(self, initial: bool = False) -> None:
         if self._busy:
@@ -510,6 +588,15 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             self._set_busy(False)
         return False
 
+    @staticmethod
+    def _write_temp_env(cfg_dict: dict[str, str]) -> str:
+        content = "\n".join(f"{k}={v}" for k, v in cfg_dict.items()) + "\n"
+        fd, tmp_path = tempfile.mkstemp(prefix="my-bluefin-cfg-", suffix=".env")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o644)
+        return tmp_path
+
     def apply_changes(self) -> None:
         if self._busy:
             return
@@ -518,37 +605,57 @@ class MyBluefinWindow(Adw.ApplicationWindow):
             self.show_toast(f"未找到后端工具: {ctl}")
             return
 
-        content = self._collect_config_text()
-        fd, tmp_path = tempfile.mkstemp(prefix="my-bluefin-cfg-", suffix=".env")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(tmp_path, 0o644)
+        sys_diff, usr_diff = self._compute_changes()
+        if not sys_diff and not usr_diff:
+            self.show_toast("当前配置没有改动")
+            return
 
+        sys_tmp = self._write_temp_env(sys_diff) if sys_diff else ""
+        usr_tmp = self._write_temp_env(usr_diff) if usr_diff else ""
         self._set_busy(True)
 
         def worker() -> None:
             try:
-                res_sys = subprocess.run(
-                    ["pkexec", ctl, "apply-system", "--config", tmp_path],
-                    capture_output=True,
-                    text=True,
-                )
-                if res_sys.returncode != 0:
-                    err_msg = res_sys.stderr.strip() or res_sys.stdout.strip() or f"退出码 {res_sys.returncode}"
-                    GLib.idle_add(self._on_apply_done, False, f"系统配置应用失败: {err_msg}")
-                    return
+                if sys_tmp:
+                    res_sys = subprocess.run(
+                        ["pkexec", ctl, "apply-system", "--config", sys_tmp],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res_sys.returncode != 0:
+                        err_msg = res_sys.stderr.strip() or res_sys.stdout.strip() or f"退出码 {res_sys.returncode}"
+                        GLib.idle_add(self._on_apply_done, False, f"系统配置应用失败: {err_msg}")
+                        return
 
-                res_usr = subprocess.run([ctl, "apply-user"], capture_output=True, text=True)
-                if res_usr.returncode != 0:
-                    err_msg = res_usr.stderr.strip() or res_usr.stdout.strip() or f"退出码 {res_usr.returncode}"
-                    GLib.idle_add(self._on_apply_done, False, f"用户服务同步失败: {err_msg}")
-                    return
+                if usr_tmp:
+                    res_usr = subprocess.run(
+                        [ctl, "apply-user", "--config", usr_tmp],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res_usr.returncode != 0:
+                        err_msg = res_usr.stderr.strip() or res_usr.stdout.strip() or f"退出码 {res_usr.returncode}"
+                        GLib.idle_add(self._on_apply_done, False, f"用户配置应用失败: {err_msg}")
+                        return
+                elif "RUSTUP_MIRROR_BASE" in sys_diff:
+                    res_usr = subprocess.run([ctl, "apply-user"], capture_output=True, text=True)
+                    if res_usr.returncode != 0:
+                        err_msg = res_usr.stderr.strip() or res_usr.stdout.strip() or f"退出码 {res_usr.returncode}"
+                        GLib.idle_add(self._on_apply_done, False, f"用户环境变量同步失败: {err_msg}")
+                        return
 
                 fresh = fetch_status()
-                GLib.idle_add(self._on_apply_done, True, "全部配置已保存并应用生效", fresh)
+                if sys_diff and usr_diff:
+                    ok_msg = "系统与用户配置已全部保存并生效"
+                elif sys_diff:
+                    ok_msg = "系统配置已保存并应用生效"
+                else:
+                    ok_msg = "用户配置已免密生效"
+                GLib.idle_add(self._on_apply_done, True, ok_msg, fresh)
             finally:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
+                for p in (sys_tmp, usr_tmp):
+                    if p and os.path.exists(p):
+                        os.unlink(p)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -556,7 +663,7 @@ class MyBluefinWindow(Adw.ApplicationWindow):
         self._set_busy(False)
         if fresh is not None:
             self._populate_from_state(fresh)
-        self.show_toast(msg if ok else msg)
+        self.show_toast(msg)
         return False
 
     def confirm_reset_defaults(self) -> None:
@@ -577,10 +684,10 @@ class MyBluefinWindow(Adw.ApplicationWindow):
     def _on_reset_dialog_response(self, _dialog: Adw.AlertDialog, response: str) -> None:
         if response != "reset":
             return
-        self.run_privileged_action(["reset-defaults"], "已恢复默认配置", also_apply_user=True)
+        self.run_privileged_action(["reset-defaults"], "已恢复默认配置", user_subargs=["apply-user", "--reset"])
 
     def run_privileged_action(
-        self, subargs: list[str], success_msg: str, also_apply_user: bool = False
+        self, subargs: list[str], success_msg: str, user_subargs: list[str] | None = None
     ) -> None:
         if self._busy:
             return
@@ -593,8 +700,8 @@ class MyBluefinWindow(Adw.ApplicationWindow):
                 err_msg = res.stderr.strip() or res.stdout.strip() or f"退出码 {res.returncode}"
                 GLib.idle_add(self._on_apply_done, False, f"操作失败: {err_msg}")
                 return
-            if also_apply_user:
-                subprocess.run([ctl, "apply-user"], capture_output=True, text=True)
+            if user_subargs:
+                subprocess.run([ctl, *user_subargs], capture_output=True, text=True)
             try:
                 fresh = fetch_status()
             except Exception:
@@ -648,7 +755,7 @@ def run_self_test() -> int:
     """Verify my-bluefin-ctl status output and GUI class initialization."""
     data = fetch_status()
     assert "config" in data and "system" in data, "Invalid status payload"
-    assert len(data["config"]) == 19, f"Expected 19 keys, got {len(data['config'])}"
+    assert len(data["config"]) == 16, f"Expected 16 keys, got {len(data['config'])}"
     if Gtk.init_check() and Gdk.Display.get_default() is not None:
         Adw.init()
         app = MyBluefinApp()

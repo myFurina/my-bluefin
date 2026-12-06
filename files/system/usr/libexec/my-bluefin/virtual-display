@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Native Kernel Virtual Display Controller (GNOME gdctl & niri Wayland)
+# - Supports extended screen (`on`) and solo/privacy screen (`solo`)
+# - Auto-honors $SUNSHINE_CLIENT_WIDTH / HEIGHT / FPS when called from prep-cmd
+# ==============================================================================
+set -u
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+fi
+
+USER_CFG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/my-bluefin/user.env"
+CFG_FILE="/etc/my-bluefin/config.env"
+DEFAULT_CFG_FILE="/usr/share/my-bluefin/config.env.default"
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/my-bluefin"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/my-bluefin"
+
+VDISP_STATE_FILE="${STATE_DIR}/virtual-display.state"
+INHIBIT_PID_FILE="${RUNTIME_DIR}/virtual-display-inhibit.pid"
+
+read_cfg_var() {
+    local key="$1" default="$2" legacy_key="SUNSHINE_${1}" src="" raw="" k=""
+    for src in "$USER_CFG_FILE" "$CFG_FILE" "$DEFAULT_CFG_FILE"; do
+        [ -f "$src" ] || continue
+        for k in "$key" "$legacy_key"; do
+            raw=$(grep -E "^[[:space:]]*${k}=" "$src" 2>/dev/null | tail -n 1 | cut -d'=' -f2- \
+                | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)
+            if [ -n "$raw" ]; then
+                echo "$raw"
+                return 0
+            fi
+        done
+    done
+    echo "$default"
+}
+
+notify_display() {
+    local title="$1" message="$2" urgency="${3:-normal}" icon="${4:-video-display-symbolic}"
+    if [ "$urgency" = "critical" ]; then
+        echo "[$title] $message" >&2
+    else
+        echo "[$title] $message"
+    fi
+    if command -v notify-send >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
+        notify-send -u "$urgency" -i "$icon" "$title" "$message" 2>/dev/null || true
+    fi
+}
+
+stop_pid_file() {
+    local pid_file="$1"
+    if [ -f "$pid_file" ]; then
+        local pid=""
+        read -r pid < "$pid_file" 2>/dev/null || true
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pid_file"
+    fi
+}
+
+find_virtual_connector_sysfs() {
+    local pref="$1"
+    if [ "$pref" != "auto" ]; then
+        for d in /sys/class/drm/card*-"${pref}"; do
+            [ -w "${d}/status" ] && { echo "$d"; return 0; }
+        done
+        return 1
+    fi
+    local edid_param="" edid_conn=""
+    [ -r /sys/module/drm/parameters/edid_firmware ] && edid_param=$(cat /sys/module/drm/parameters/edid_firmware 2>/dev/null || true)
+    [[ "$edid_param" == *:* ]] && edid_conn="${edid_param%%:*}"
+    for d in /sys/class/drm/card*-DP-*; do
+        [ -w "${d}/status" ] || continue
+        local base card_name conn_name drv=""
+        base=$(basename "$d")
+        card_name="${base%%-*}"
+        conn_name="${base#*-}"
+        drv=$(grep -E '^DRIVER=' "/sys/class/drm/${card_name}/device/uevent" 2>/dev/null | cut -d'=' -f2 || true)
+        case "$drv" in
+            i915|xe|amdgpu)
+                local st=""
+                st=$(cat "${d}/status" 2>/dev/null || true)
+                if [ "$conn_name" = "$edid_conn" ] || [ "$st" = "disconnected" ]; then
+                    echo "$d"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+detect_physical_output() {
+    local exclude="$1" fallback=""
+    for d in /sys/class/drm/card*-*; do
+        [ -r "${d}/status" ] || continue
+        local base conn st
+        base=$(basename "$d")
+        conn="${base#*-}"
+        [ "$conn" = "$exclude" ] && continue
+        st=$(cat "${d}/status" 2>/dev/null || true)
+        if [ "$st" = "connected" ]; then
+            [[ "$conn" == eDP-* ]] && { echo "$conn"; return 0; }
+            [ -z "$fallback" ] && fallback="$conn"
+        fi
+    done
+    echo "${fallback:-eDP-1}"
+}
+
+pick_gdctl_mode() {
+    local vconn="$1" req_w="${2:-}" req_h="${3:-}" req_fps="${4:-60}"
+    [ -n "$req_w" ] && [ -n "$req_h" ] || return 0
+    command -v gdctl >/dev/null 2>&1 || return 0
+    local out
+    out=$(gdctl show -m 2>/dev/null || true)
+    [ -n "$out" ] || return 0
+    python3 -B -c '
+import re, sys
+vconn, rw, rh, rfps, text = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
+in_mon, in_modes = False, False
+best_mode, best_diff = "", 1e9
+mon_re = re.compile(r"Monitor\s+([A-Za-z0-9-]+)\b")
+mode_re = re.compile(rf"\b({re.escape(rw)}x{re.escape(rh)}@([0-9]+(?:\.[0-9]+)?)\S*)")
+for line in text.splitlines():
+    m = mon_re.search(line)
+    if m:
+        in_mon = (m.group(1) == vconn)
+        in_modes = False
+        continue
+    if not in_mon:
+        continue
+    if "Modes" in line or "Current mode" in line or "Preferred mode" in line:
+        in_modes = True
+        continue
+    if "Preferences" in line or not line.strip():
+        in_modes = False
+        continue
+    if in_modes:
+        mm = mode_re.search(line)
+        if mm:
+            diff = abs(float(mm.group(2)) - rfps)
+            if diff < best_diff:
+                best_diff = diff
+                best_mode = mm.group(1)
+if best_mode:
+    print(best_mode)
+' "$vconn" "$req_w" "$req_h" "${req_fps:-60}" "$out" 2>/dev/null || true
+}
+
+apply_niri_vdisplay_opts() {
+    local vconn="$1" scale="$2" req_w="$3" req_h="$4" req_fps="$5"
+    niri msg output "$vconn" on >/dev/null 2>&1 || return 1
+    if [ -n "$req_w" ] && [ -n "$req_h" ]; then
+        if [ -n "$req_fps" ]; then
+            niri msg output "$vconn" mode "${req_w}x${req_h}@${req_fps}" >/dev/null 2>&1 || \
+                niri msg output "$vconn" mode "${req_w}x${req_h}" >/dev/null 2>&1 || true
+        else
+            niri msg output "$vconn" mode "${req_w}x${req_h}" >/dev/null 2>&1 || true
+        fi
+    fi
+    [ -n "$scale" ] && niri msg output "$vconn" scale "$scale" >/dev/null 2>&1 || true
+    return 0
+}
+
+switch_compositor_outputs() {
+    local mode="$1" vconn="$2" pconn="$3" scale="${4:-}" req_w="${5:-}" req_h="${6:-}" req_fps="${7:-}"
+    if [ -n "${NIRI_SOCKET:-}" ] && command -v niri >/dev/null 2>&1; then
+        if [ "$mode" = "off" ]; then
+            niri msg output "$pconn" on >/dev/null 2>&1 || true
+            niri msg output "$vconn" off >/dev/null 2>&1 || true
+            return 0
+        fi
+        apply_niri_vdisplay_opts "$vconn" "$scale" "$req_w" "$req_h" "$req_fps" || return 1
+        if [ "$mode" = "solo" ] && [ -n "$pconn" ]; then
+            niri msg output "$pconn" off >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    if command -v gdctl >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-${DISPLAY:-}}" ]; then
+        if [ "$mode" = "off" ]; then
+            gdctl set --logical-monitor --primary --monitor "$pconn" >/dev/null 2>&1 && return 0
+            return 1
+        fi
+        local exact_mode=""
+        exact_mode=$(pick_gdctl_mode "$vconn" "$req_w" "$req_h" "${req_fps:-60}")
+
+        if [ "$mode" = "extend" ] && [ -n "$pconn" ]; then
+            local -a v_args=()
+            [ -n "$scale" ] && v_args+=(--scale "$scale")
+            if [ -n "$exact_mode" ]; then
+                gdctl set --logical-monitor --primary --monitor "$pconn" \
+                    --logical-monitor --right-of "$pconn" "${v_args[@]}" --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+            fi
+            gdctl set --logical-monitor --primary --monitor "$pconn" \
+                --logical-monitor --right-of "$pconn" "${v_args[@]}" --monitor "$vconn" >/dev/null 2>&1 && return 0
+            gdctl set --logical-monitor --primary --monitor "$pconn" \
+                --logical-monitor --right-of "$pconn" --monitor "$vconn" >/dev/null 2>&1 && return 0
+            return 1
+        fi
+
+        if [ -n "$scale" ] && [ -n "$exact_mode" ]; then
+            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+        fi
+        if [ -n "$exact_mode" ]; then
+            gdctl set --logical-monitor --primary --monitor "$vconn" --mode "$exact_mode" >/dev/null 2>&1 && return 0
+        fi
+        if [ -n "$scale" ]; then
+            gdctl set --logical-monitor --primary --scale "$scale" --monitor "$vconn" >/dev/null 2>&1 && return 0
+        fi
+        gdctl set --logical-monitor --primary --monitor "$vconn" >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+start_idle_inhibitor() {
+    stop_pid_file "$INHIBIT_PID_FILE"
+    mkdir -p "$RUNTIME_DIR"
+    if command -v systemd-inhibit >/dev/null 2>&1; then
+        setsid systemd-inhibit --what=idle:sleep --who="virtual-display" --why="Virtual display active" --mode=block sleep infinity </dev/null >/dev/null 2>&1 &
+        echo $! > "$INHIBIT_PID_FILE"
+    fi
+}
+
+lock_desktop_session() {
+    if command -v dbus-send >/dev/null 2>&1; then
+        if dbus-send --session --dest=org.gnome.ScreenSaver --type=method_call --print-reply \
+            /org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    local sid="${XDG_SESSION_ID:-}"
+    [ -z "$sid" ] && command -v loginctl >/dev/null 2>&1 && sid=$(loginctl show-user "$UID" -p Display --value 2>/dev/null | awk '{print $1}' || true)
+    if command -v loginctl >/dev/null 2>&1; then
+        [ -n "$sid" ] && loginctl lock-session "$sid" 2>/dev/null || loginctl lock-session 2>/dev/null || true
+    fi
+    sleep 0.3
+    if [ -n "${NIRI_SOCKET:-}" ] && ! pgrep -u "$UID" -x 'hyprlock|swaylock|gtklock' >/dev/null 2>&1; then
+        if command -v hyprlock >/dev/null 2>&1; then
+            setsid hyprlock </dev/null >/dev/null 2>&1 &
+        elif command -v swaylock >/dev/null 2>&1; then
+            setsid swaylock -f </dev/null >/dev/null 2>&1 &
+        fi
+    fi
+}
+
+enable_virtual_display() {
+    local mode="$1" req_w="$2" req_h="$3" req_fps="$4" req_scale="$5"
+    local enabled pref scale vsysfs vbase vconn pconn edid_param=""
+    enabled=$(read_cfg_var "VIRTUAL_DISPLAY_ENABLE" "true" | tr '[:upper:]' '[:lower:]')
+    if [ "$enabled" != "true" ]; then
+        notify_display "虚拟显示器未启用" "请在 My Bluefin 控制台启用原生虚拟显示器。" "critical"
+        return 1
+    fi
+    pref=$(read_cfg_var "VIRTUAL_DISPLAY_CONNECTOR" "auto")
+    scale="${req_scale:-$(read_cfg_var "VIRTUAL_DISPLAY_SCALE" "1.0")}"
+    vsysfs=$(find_virtual_connector_sysfs "$pref") || {
+        notify_display "虚拟显示器错误" "未找到可用的 DRM 空闲接口 (${pref})。" "critical"
+        return 1
+    }
+    vbase=$(basename "$vsysfs")
+    vconn="${vbase#*-}"
+
+    [ -r /sys/module/drm/parameters/edid_firmware ] && edid_param=$(cat /sys/module/drm/parameters/edid_firmware 2>/dev/null || true)
+    if ! grep -qE "(^|,)${vconn}:" <<< "$edid_param"; then
+        notify_display "虚拟显示器错误" "内核尚未为 ${vconn} 加载 EDID 固件，请在控制台应用系统配置。" "critical"
+        return 1
+    fi
+
+    pconn=$(detect_physical_output "$vconn")
+    mkdir -p "$STATE_DIR"
+    printf 'mode=%s\nvsysfs=%s\nvconn=%s\npconn=%s\n' "$mode" "$vsysfs" "$vconn" "$pconn" > "$VDISP_STATE_FILE"
+
+    if ! echo on > "${vsysfs}/status" 2>/dev/null; then
+        rm -f "$VDISP_STATE_FILE"
+        notify_display "虚拟显示器错误" "无权写入 ${vsysfs}/status，请确认 DRM udev 规则已生效。" "critical"
+        return 1
+    fi
+
+    local ready=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if [ -s "${vsysfs}/modes" ]; then
+            ready=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [ "$ready" -eq 0 ] || ! switch_compositor_outputs "$mode" "$vconn" "$pconn" "$scale" "$req_w" "$req_h" "$req_fps"; then
+        echo detect > "${vsysfs}/status" 2>/dev/null || true
+        rm -f "$VDISP_STATE_FILE"
+        notify_display "虚拟显示器错误" "合成器切换虚拟显示器 (${vconn}) 失败。" "critical"
+        return 1
+    fi
+
+    if [ "$mode" = "solo" ]; then
+        start_idle_inhibitor
+        notify_display "虚拟显示器" "已切换至仅虚拟屏模式 (${vconn})，物理屏幕已关闭"
+    else
+        notify_display "虚拟显示器" "已开启扩展虚拟屏 (${vconn})"
+    fi
+    return 0
+}
+
+disable_virtual_display() {
+    local lock_mode="${1:-never}"
+    local had_state=false prev_mode="extend" vsysfs="" vconn="" pconn=""
+    stop_pid_file "$INHIBIT_PID_FILE"
+
+    if [ -f "$VDISP_STATE_FILE" ]; then
+        had_state=true
+        while IFS='=' read -r k v; do
+            case "$k" in
+                mode)   prev_mode="$v" ;;
+                vsysfs) vsysfs="$v" ;;
+                vconn)  vconn="$v" ;;
+                pconn)  pconn="$v" ;;
+            esac
+        done < "$VDISP_STATE_FILE"
+        if [ -n "$pconn" ]; then
+            switch_compositor_outputs "off" "$vconn" "$pconn" || true
+        fi
+        sleep 0.2
+        [ -n "$vsysfs" ] && [ -w "${vsysfs}/status" ] && echo detect > "${vsysfs}/status" 2>/dev/null || true
+        rm -f "$VDISP_STATE_FILE"
+    fi
+
+    if [ "$lock_mode" = "always" ] || { [ "$lock_mode" = "auto" ] && [ "$prev_mode" = "solo" ] && [ "$had_state" = true ]; }; then
+        sleep 0.2
+        lock_desktop_session
+        notify_display "虚拟显示器" "已恢复物理屏幕并锁定桌面"
+    elif [ "$had_state" = true ]; then
+        notify_display "虚拟显示器" "已关闭虚拟屏幕并恢复物理输出"
+    fi
+}
+
+action="${1:-status}"
+shift || true
+
+mode="extend"
+lock_mode="never"
+req_w="${SUNSHINE_CLIENT_WIDTH:-}"
+req_h="${SUNSHINE_CLIENT_HEIGHT:-}"
+req_fps="${SUNSHINE_CLIENT_FPS:-}"
+req_scale=""
+
+case "$action" in
+    solo|privacy)
+        action="on"
+        mode="solo"
+        ;;
+    restore)
+        action="off"
+        ;;
+esac
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --only|--solo) mode="solo" ;;
+        --extend)      mode="extend" ;;
+        --lock)        lock_mode="always" ;;
+        --no-lock)     lock_mode="never" ;;
+        --auto-lock)   lock_mode="auto" ;;
+        --width)       req_w="${2:-}"; shift ;;
+        --height)      req_h="${2:-}"; shift ;;
+        --fps)         req_fps="${2:-}"; shift ;;
+        --scale)       req_scale="${2:-}"; shift ;;
+        *)
+            echo "未知参数: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+case "$action" in
+    on)
+        enable_virtual_display "$mode" "$req_w" "$req_h" "$req_fps" "$req_scale"
+        ;;
+    off)
+        disable_virtual_display "$lock_mode"
+        ;;
+    toggle)
+        if [ -f "$VDISP_STATE_FILE" ]; then
+            disable_virtual_display "$lock_mode"
+        else
+            enable_virtual_display "$mode" "$req_w" "$req_h" "$req_fps" "$req_scale"
+        fi
+        ;;
+    status)
+        v_en=$(read_cfg_var "VIRTUAL_DISPLAY_ENABLE" "true")
+        v_pref=$(read_cfg_var "VIRTUAL_DISPLAY_CONNECTOR" "auto")
+        v_scale=$(read_cfg_var "VIRTUAL_DISPLAY_SCALE" "1.0")
+        v_edid=$(cat /sys/module/drm/parameters/edid_firmware 2>/dev/null || true)
+        echo "虚拟显示器开关: ${v_en} (接口偏好: ${v_pref}, 缩放: ${v_scale}x)"
+        echo "内核 EDID 参数: ${v_edid:-未加载}"
+        if [ -f "$VDISP_STATE_FILE" ]; then
+            cur_mode=$(grep -E '^mode=' "$VDISP_STATE_FILE" 2>/dev/null | cut -d'=' -f2 || echo "extend")
+            cur_conn=$(grep -E '^vconn=' "$VDISP_STATE_FILE" 2>/dev/null | cut -d'=' -f2 || echo "")
+            if [ "$cur_mode" = "solo" ]; then
+                echo "虚拟显示器状态: 仅虚拟屏激活 (${cur_conn})"
+            else
+                echo "虚拟显示器状态: 扩展屏激活 (${cur_conn})"
+            fi
+        else
+            echo "虚拟显示器状态: 待命"
+        fi
+        ;;
+    *)
+        echo "用法: $0 {on|solo|off|toggle|status} [--only|--extend] [--width W --height H --fps F --scale S] [--lock|--no-lock]" >&2
+        exit 1
+        ;;
+esac

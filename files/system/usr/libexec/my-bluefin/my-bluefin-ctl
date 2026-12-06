@@ -43,9 +43,7 @@ BOOL_KEYS = {
     "KVM_NOPASSWD_POLKIT",
     "PODMAN_SOCKET_ENABLE",
     "ANDROID_UDEV_ENABLE",
-    "SUNSHINE_UDEV_ENABLE",
-    "SUNSHINE_STEALTH_TAILSCALE",
-    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE",
+    "VIRTUAL_DISPLAY_ENABLE",
     "TAILSCALE_SYSTRAY_ENABLE",
     "FCITX5_ENABLE",
 }
@@ -59,18 +57,37 @@ ALL_KEYS = (
     "KVM_NOPASSWD_POLKIT",
     "PODMAN_SOCKET_ENABLE",
     "ANDROID_UDEV_ENABLE",
-    "SUNSHINE_UDEV_ENABLE",
-    "SUNSHINE_STEALTH_TAILSCALE",
-    "SUNSHINE_PRIVACY_GUARD_INTERVAL",
-    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE",
-    "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR",
-    "SUNSHINE_VIRTUAL_DISPLAY_SCALE",
+    "VIRTUAL_DISPLAY_ENABLE",
+    "VIRTUAL_DISPLAY_CONNECTOR",
+    "VIRTUAL_DISPLAY_SCALE",
     "DUALBOOT_GRUB_ENABLE",
     "DUALBOOT_GRUB_TIMEOUT",
     "DUALBOOT_GRUB_DEFAULT",
     "TAILSCALE_SYSTRAY_ENABLE",
     "FCITX5_ENABLE",
 )
+
+LEGACY_KEY_MAP = {
+    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "VIRTUAL_DISPLAY_ENABLE",
+    "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": "VIRTUAL_DISPLAY_CONNECTOR",
+    "SUNSHINE_VIRTUAL_DISPLAY_SCALE": "VIRTUAL_DISPLAY_SCALE",
+}
+
+USER_KEYS = (
+    "PODMAN_SOCKET_ENABLE",
+    "TAILSCALE_SYSTRAY_ENABLE",
+    "FCITX5_ENABLE",
+    "VIRTUAL_DISPLAY_SCALE",
+)
+USER_KEY_SET = set(USER_KEYS)
+SYSTEM_KEYS = tuple(k for k in ALL_KEYS if k not in USER_KEY_SET)
+
+
+def user_config_path() -> Path:
+    """Resolve per-user override config path under XDG_CONFIG_HOME."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "my-bluefin/user.env"
 
 DEFAULT_CONFIG = {
     "FLATHUB_MIRROR_ENABLE": "true",
@@ -81,12 +98,9 @@ DEFAULT_CONFIG = {
     "KVM_NOPASSWD_POLKIT": "true",
     "PODMAN_SOCKET_ENABLE": "true",
     "ANDROID_UDEV_ENABLE": "true",
-    "SUNSHINE_UDEV_ENABLE": "true",
-    "SUNSHINE_STEALTH_TAILSCALE": "true",
-    "SUNSHINE_PRIVACY_GUARD_INTERVAL": "0.5",
-    "SUNSHINE_VIRTUAL_DISPLAY_ENABLE": "true",
-    "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR": "auto",
-    "SUNSHINE_VIRTUAL_DISPLAY_SCALE": "1.0",
+    "VIRTUAL_DISPLAY_ENABLE": "true",
+    "VIRTUAL_DISPLAY_CONNECTOR": "auto",
+    "VIRTUAL_DISPLAY_SCALE": "1.0",
     "DUALBOOT_GRUB_ENABLE": "auto",
     "DUALBOOT_GRUB_TIMEOUT": "1",
     "DUALBOOT_GRUB_DEFAULT": "linux",
@@ -116,17 +130,14 @@ CONFIG_SECTIONS = (
         "3. 硬件设备规则 (udev)",
         (
             ("ANDROID_UDEV_ENABLE", "是否启用 Android ADB/Fastboot udev 规则 (true/false)"),
-            ("SUNSHINE_UDEV_ENABLE", "是否启用 Sunshine 虚拟手柄 udev 规则 (true/false)"),
         ),
     ),
     (
-        "4. Sunshine 串流与隐私屏",
+        "4. 原生虚拟显示器",
         (
-            ("SUNSHINE_STEALTH_TAILSCALE", "是否启用校园网隐身模式（仅绑定 Tailscale IP）(true/false)"),
-            ("SUNSHINE_PRIVACY_GUARD_INTERVAL", "隐私屏亮度防篡改守护轮询间隔（秒）"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_ENABLE", "是否启用原生虚拟显示器防窥模式 (true/false)"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR", "虚拟显示器接管接口 (auto 或如 DP-1)"),
-            ("SUNSHINE_VIRTUAL_DISPLAY_SCALE", "虚拟显示器缩放倍率 (1.0-3.0)"),
+            ("VIRTUAL_DISPLAY_ENABLE", "是否启用原生虚拟显示器 (EDID + DRM 权限) (true/false)"),
+            ("VIRTUAL_DISPLAY_CONNECTOR", "虚拟显示器接管接口 (auto 或如 DP-1)"),
+            ("VIRTUAL_DISPLAY_SCALE", "虚拟显示器缩放倍率 (1.0-3.0)"),
         ),
     ),
     (
@@ -197,28 +208,20 @@ def validate_value(key: str, raw: str) -> str:
     if key in {"HOMEBREW_MIRROR_BASE", "RUSTUP_MIRROR_BASE"}:
         return validate_url(key, value, allow_official=True)
 
-    if key == "SUNSHINE_PRIVACY_GUARD_INTERVAL":
-        try:
-            num = float(value)
-        except ValueError as exc:
-            raise ValueError(f"{key} must be a number between 0.1 and 10.0") from exc
-        if not (0.1 <= num <= 10.0):
-            raise ValueError(f"{key} must be between 0.1 and 10.0")
-        return f"{num:g}"
-
-    if key == "SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR":
+    if key == "VIRTUAL_DISPLAY_CONNECTOR":
         if not re.fullmatch(r"[A-Za-z0-9-]+", value):
             raise ValueError(f"{key} must be 'auto' or a DRM connector name like 'DP-1'")
         return "auto" if value.lower() == "auto" else value
 
-    if key == "SUNSHINE_VIRTUAL_DISPLAY_SCALE":
+    if key == "VIRTUAL_DISPLAY_SCALE":
         try:
             scale = float(value)
         except ValueError as exc:
             raise ValueError(f"{key} must be a number between 1.0 and 3.0") from exc
         if not (1.0 <= scale <= 3.0):
             raise ValueError(f"{key} must be between 1.0 and 3.0")
-        return f"{scale:.2f}".rstrip("0").rstrip(".") if "." in f"{scale:.2f}" else f"{scale:.1f}"
+        s = f"{scale:.2f}".rstrip("0").rstrip(".")
+        return f"{s}.0" if "." not in s else s
 
     if key == "DUALBOOT_GRUB_ENABLE":
         low = value.lower()
@@ -261,6 +264,14 @@ def parse_env_file(path: Path, strict: bool = True) -> dict[str, str]:
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
             val = val[1:-1]
         if key not in ALL_KEYS:
+            if not strict and key in LEGACY_KEY_MAP:
+                mapped_key = LEGACY_KEY_MAP[key]
+                if mapped_key not in parsed:
+                    try:
+                        parsed[mapped_key] = validate_value(mapped_key, val)
+                    except ValueError:
+                        pass
+                continue
             if strict:
                 raise ValueError(f"{path}:{lineno}: unsupported key {key!r}")
             continue
@@ -268,8 +279,12 @@ def parse_env_file(path: Path, strict: bool = True) -> dict[str, str]:
     return parsed
 
 
-def load_effective_config(override_path: Path | None = None, allow_repo_fallback: bool = False) -> dict[str, str]:
-    """Load default config merged with /etc/my-bluefin/config.env and optional override."""
+def load_effective_config(
+    override_path: Path | None = None,
+    allow_repo_fallback: bool = False,
+    include_user: bool = True,
+) -> dict[str, str]:
+    """Load default config merged with /etc/my-bluefin/config.env, optional user overrides, and override file."""
     cfg = dict(DEFAULT_CONFIG)
     if DEFAULT_CONFIG_PATH.is_file():
         cfg.update(parse_env_file(DEFAULT_CONFIG_PATH, strict=False))
@@ -279,10 +294,35 @@ def load_effective_config(override_path: Path | None = None, allow_repo_fallback
     if CONFIG_PATH.is_file():
         cfg.update(parse_env_file(CONFIG_PATH, strict=False))
 
+    if include_user and os.geteuid() != 0:
+        u_path = user_config_path()
+        if u_path.is_file():
+            user_overrides = parse_env_file(u_path, strict=False)
+            for k, v in user_overrides.items():
+                if k in USER_KEY_SET:
+                    cfg[k] = v
+
     if override_path is not None:
         cfg.update(parse_env_file(override_path, strict=True))
 
     return cfg
+
+
+def render_user_config_env(user_cfg: dict[str, str]) -> str:
+    """Format per-user override config dictionary cleanly with comments."""
+    desc_map = {k: desc for _title, items in CONFIG_SECTIONS for k, desc in items}
+    lines = [
+        "# my-bluefin 用户级覆盖配置（免密生效，优先级高于 /etc/my-bluefin/config.env）",
+        "# 应用命令: /usr/libexec/my-bluefin/my-bluefin-ctl apply-user --config <file>",
+        "",
+    ]
+    for key in USER_KEYS:
+        if key in user_cfg:
+            if key in desc_map:
+                lines.append(f"# {desc_map[key]}")
+            lines.append(f"{key}={user_cfg[key]}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def render_config_env(cfg: dict[str, str]) -> str:
@@ -467,12 +507,15 @@ def detect_virtual_display_connector(pref: str) -> str:
 
 def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
     """Persist built-in multi-mode EDID and live-apply drm.edid_firmware without reboot."""
-    tmpfiles_conf = Path("/etc/tmpfiles.d/99-sunshine-virtual-display.conf")
+    tmpfiles_conf = Path("/etc/tmpfiles.d/99-my-bluefin-virtual-display.conf")
+    legacy_tmpfiles_conf = Path("/etc/tmpfiles.d/99-sunshine-virtual-display.conf")
     legacy_fw_root = Path("/etc/my-bluefin/firmware")
     fw_path_param = Path("/sys/module/firmware_class/parameters/path")
     param_path = Path("/sys/module/drm/parameters/edid_firmware")
     cur_edid = read_edid_firmware_param()
 
+    if legacy_tmpfiles_conf.exists():
+        legacy_tmpfiles_conf.unlink()
     if legacy_fw_root.exists():
         shutil.rmtree(legacy_fw_root, ignore_errors=True)
     if fw_path_param.is_file():
@@ -504,11 +547,12 @@ def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
         print("[warn] 未探测到可用的核显/A卡空闲 DP 接口，跳过虚拟显示器 EDID 配置", file=sys.stderr)
         return
 
-    edid_file = (
-        "edid/sunshine-virtual.bin"
-        if Path("/usr/lib/firmware/edid/sunshine-virtual.bin").is_file()
-        else "edid/1920x1080.bin"
-    )
+    if Path("/usr/lib/firmware/edid/virtual-display.bin").is_file():
+        edid_file = "edid/virtual-display.bin"
+    elif Path("/usr/lib/firmware/edid/sunshine-virtual.bin").is_file():
+        edid_file = "edid/sunshine-virtual.bin"
+    else:
+        edid_file = "edid/1920x1080.bin"
     value = f"{conn}:{edid_file}"
     atomic_write_text(
         tmpfiles_conf,
@@ -522,9 +566,10 @@ def apply_virtual_display_config(enable: bool, connector_pref: str) -> None:
             print(f"[warn] 即时写入 edid_firmware 失败: {exc}", file=sys.stderr)
 
 
-def apply_flathub_config(enable: bool, mirror_url: str, firstboot: bool) -> None:
-    """Sync Flathub mirror timer and ostree contenturl."""
-    toggle_systemd_units(("flatpak-ustc-mirror.timer",), enable=enable, user=False)
+def apply_flathub_config(enable: bool, mirror_url: str, firstboot: bool, changed: bool) -> None:
+    """Sync Flathub mirror timer and ostree contenturl without blocking network probes."""
+    if firstboot or changed or is_systemd_unit_active("flatpak-ustc-mirror.timer", user=False) != enable:
+        toggle_systemd_units(("flatpak-ustc-mirror.timer",), enable=enable, user=False)
 
     if firstboot:
         if FLATPAK_REPO.exists() and shutil.which("ostree"):
@@ -534,9 +579,18 @@ def apply_flathub_config(enable: bool, mirror_url: str, firstboot: bool) -> None
                 run_cmd(["ostree", "config", f"--repo={FLATPAK_REPO}", "unset", 'remote "flathub".contenturl'])
         return
 
+    cur_url = ""
+    if FLATPAK_REPO.exists() and shutil.which("ostree"):
+        cur_res = run_cmd(["ostree", "config", f"--repo={FLATPAK_REPO}", "get", 'remote "flathub".contenturl'])
+        if cur_res.returncode == 0:
+            cur_url = cur_res.stdout.strip().rstrip("/")
+    desired_url = mirror_url.rstrip("/") if enable else ""
+    if not changed and cur_url == desired_url:
+        return
+
     optimizer = Path("/usr/bin/optimize-flathub")
     if optimizer.is_file() and os.access(optimizer, os.X_OK):
-        res = run_cmd([str(optimizer)])
+        res = run_cmd([str(optimizer), "--no-probe"])
         if res.returncode != 0 and res.stderr.strip():
             print(f"[warn] optimize-flathub: {res.stderr.strip()}", file=sys.stderr)
 
@@ -553,7 +607,8 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        cfg = load_effective_config(override_path=override, allow_repo_fallback=False)
+        old_cfg = load_effective_config(override_path=None, allow_repo_fallback=False, include_user=False)
+        cfg = load_effective_config(override_path=override, allow_repo_fallback=False, include_user=False)
     except ValueError as exc:
         print(f"错误: 配置校验失败: {exc}", file=sys.stderr)
         return 1
@@ -569,16 +624,24 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
 
     apply_homebrew_config(cfg["HOMEBREW_MIRROR_BASE"])
     apply_rust_config(cfg["RUSTUP_MIRROR_BASE"])
+    flathub_changed = (
+        old_cfg["FLATHUB_MIRROR_ENABLE"] != cfg["FLATHUB_MIRROR_ENABLE"]
+        or old_cfg["FLATHUB_MIRROR_URL"] != cfg["FLATHUB_MIRROR_URL"]
+    )
     apply_flathub_config(
         enable=(cfg["FLATHUB_MIRROR_ENABLE"] == "true"),
         mirror_url=cfg["FLATHUB_MIRROR_URL"],
         firstboot=args.firstboot,
+        changed=flathub_changed,
     )
 
     toggle_systemd_units(KVM_SOCKETS, enable=(cfg["KVM_ENABLE"] == "true"), user=False)
-    toggle_systemd_units(("podman.socket",), enable=(cfg["PODMAN_SOCKET_ENABLE"] == "true"), global_scope=True)
-    toggle_systemd_units(("tailscale-systray.service",), enable=(cfg["TAILSCALE_SYSTRAY_ENABLE"] == "true"), global_scope=True)
-    toggle_systemd_units(("fcitx5.service",), enable=(cfg["FCITX5_ENABLE"] == "true"), global_scope=True)
+    if args.firstboot or old_cfg["PODMAN_SOCKET_ENABLE"] != cfg["PODMAN_SOCKET_ENABLE"]:
+        toggle_systemd_units(("podman.socket",), enable=(cfg["PODMAN_SOCKET_ENABLE"] == "true"), global_scope=True)
+    if args.firstboot or old_cfg["TAILSCALE_SYSTRAY_ENABLE"] != cfg["TAILSCALE_SYSTRAY_ENABLE"]:
+        toggle_systemd_units(("tailscale-systray.service",), enable=(cfg["TAILSCALE_SYSTRAY_ENABLE"] == "true"), global_scope=True)
+    if args.firstboot or old_cfg["FCITX5_ENABLE"] != cfg["FCITX5_ENABLE"]:
+        toggle_systemd_units(("fcitx5.service",), enable=(cfg["FCITX5_ENABLE"] == "true"), global_scope=True)
     sync_rule_file(
         "50-libvirt-nopasswd.rules",
         Path("/etc/polkit-1/rules.d/50-libvirt-nopasswd.rules"),
@@ -592,14 +655,17 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
         enable=(cfg["ANDROID_UDEV_ENABLE"] == "true"),
     )
     udev_changed |= sync_rule_file(
-        "65-my-bluefin-sunshine.rules",
-        Path("/etc/udev/rules.d/65-my-bluefin-sunshine.rules"),
-        enable=(cfg["SUNSHINE_UDEV_ENABLE"] == "true"),
+        "65-my-bluefin-virtual-display.rules",
+        Path("/etc/udev/rules.d/65-my-bluefin-virtual-display.rules"),
+        enable=(cfg["VIRTUAL_DISPLAY_ENABLE"] == "true"),
     )
-    legacy_sunshine_rule = Path("/etc/udev/rules.d/60-sunshine.rules")
-    if legacy_sunshine_rule.exists():
-        legacy_sunshine_rule.unlink()
-        udev_changed = True
+    for legacy_rule in (
+        Path("/etc/udev/rules.d/60-sunshine.rules"),
+        Path("/etc/udev/rules.d/65-my-bluefin-sunshine.rules"),
+    ):
+        if legacy_rule.exists():
+            legacy_rule.unlink()
+            udev_changed = True
     if udev_changed and shutil.which("udevadm"):
         run_cmd(["udevadm", "control", "--reload-rules"])
         run_cmd([
@@ -608,12 +674,11 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
             "--subsystem-match=usb",
             "--subsystem-match=input",
             "--subsystem-match=drm",
-            "--subsystem-match=backlight",
         ])
 
     apply_virtual_display_config(
-        enable=(cfg["SUNSHINE_VIRTUAL_DISPLAY_ENABLE"] == "true"),
-        connector_pref=cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"],
+        enable=(cfg["VIRTUAL_DISPLAY_ENABLE"] == "true"),
+        connector_pref=cfg["VIRTUAL_DISPLAY_CONNECTOR"],
     )
 
     grub_sync = Path("/usr/libexec/my-bluefin/sync-grub-user-cfg")
@@ -630,13 +695,42 @@ def cmd_apply_system(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_apply_user(_args: argparse.Namespace) -> int:
-    """Apply user-level systemd units and session environment variables."""
+def cmd_apply_user(args: argparse.Namespace) -> int:
+    """Persist user-level overrides (optional) and apply user systemd units and env."""
     if os.geteuid() == 0:
         print("错误: apply-user 应在普通用户会话中运行，请勿使用 sudo/pkexec。", file=sys.stderr)
         return 1
 
-    cfg = load_effective_config(allow_repo_fallback=True)
+    u_path = user_config_path()
+    if getattr(args, "reset", False) and u_path.exists():
+        u_path.unlink()
+
+    config_arg = getattr(args, "config", None)
+    if config_arg:
+        src = Path(config_arg)
+        if not src.is_file():
+            print(f"错误: 配置文件不存在: {src}", file=sys.stderr)
+            return 1
+        try:
+            parsed = parse_env_file(src, strict=True)
+        except ValueError as exc:
+            print(f"错误: 用户配置校验失败: {exc}", file=sys.stderr)
+            return 1
+        disallowed = [k for k in parsed if k not in USER_KEY_SET]
+        if disallowed:
+            print(
+                f"错误: 以下系统级配置需要管理员权限，不能通过 apply-user 修改: {', '.join(disallowed)}",
+                file=sys.stderr,
+            )
+            return 1
+        merged: dict[str, str] = {}
+        if u_path.is_file():
+            existing = parse_env_file(u_path, strict=False)
+            merged = {k: v for k, v in existing.items() if k in USER_KEY_SET}
+        merged.update(parsed)
+        atomic_write_text(u_path, render_user_config_env(merged), mode=0o644)
+
+    cfg = load_effective_config(allow_repo_fallback=True, include_user=True)
     toggle_systemd_units(("podman.socket",), enable=(cfg["PODMAN_SOCKET_ENABLE"] == "true"), user=True)
     toggle_systemd_units(("tailscale-systray.service",), enable=(cfg["TAILSCALE_SYSTRAY_ENABLE"] == "true"), user=True)
     toggle_systemd_units(("fcitx5.service",), enable=(cfg["FCITX5_ENABLE"] == "true"), user=True)
@@ -730,9 +824,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "podman_socket_active": is_systemd_unit_active("podman.socket", user=True),
             "tailscale_systray_active": is_systemd_unit_active("tailscale-systray.service", user=True),
             "fcitx5_active": is_systemd_unit_active("fcitx5.service", user=True),
-            "sunshine_active": is_systemd_unit_active("sunshine.service", user=True),
+            "virtual_display_active": (user_config_path().parent / "virtual-display.state").is_file(),
             "tailscale_connected": ts_connected,
             "tailscale_ip": ts_ip,
+            "user_config_path": str(user_config_path()),
         }
 
     payload = {
@@ -742,13 +837,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "kvm_active": is_systemd_unit_active("virtqemud.socket", user=False),
             "kvm_polkit_installed": Path("/etc/polkit-1/rules.d/50-libvirt-nopasswd.rules").is_file(),
             "android_udev_installed": Path("/etc/udev/rules.d/51-android.rules").is_file(),
-            "sunshine_udev_installed": Path("/etc/udev/rules.d/65-my-bluefin-sunshine.rules").is_file(),
+            "virtual_display_udev_installed": Path("/etc/udev/rules.d/65-my-bluefin-virtual-display.rules").is_file(),
             "flathub_mirror_timer_active": is_systemd_unit_active("flatpak-ustc-mirror.timer", user=False),
             "flathub_contenturl": flathub_contenturl,
             "windows_efi_detected": windows_detected,
             "grub_user_cfg_installed": grub_installed,
             "virtual_display_edid": read_edid_firmware_param(),
-            "virtual_display_detected": detect_virtual_display_connector(cfg["SUNSHINE_VIRTUAL_DISPLAY_CONNECTOR"]),
+            "virtual_display_detected": detect_virtual_display_connector(cfg["VIRTUAL_DISPLAY_CONNECTOR"]),
             "efi_boot_current": efi_current,
             "efi_boot_entries": efi_entries,
         },
@@ -865,11 +960,16 @@ def cmd_reset_defaults(_args: argparse.Namespace) -> int:
 
 
 def exec_tool(executable: str, extra_args: list[str]) -> int:
-    """Replace current process with target helper executable."""
-    if not os.path.exists(executable):
+    """Replace current process with target helper executable (preferring sibling in repo)."""
+    target = executable
+    sibling = Path(__file__).resolve().parent / Path(executable).name
+    if sibling.is_file():
+        target = str(sibling)
+    elif not os.path.exists(target):
         print(f"错误: 未找到组件: {executable}", file=sys.stderr)
         return 1
-    os.execv(executable, [executable, *extra_args])
+    clean_args = extra_args[1:] if extra_args and extra_args[0] == "--" else extra_args
+    os.execv(target, [target, *clean_args])
     return 0
 
 
@@ -942,7 +1042,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sys.add_argument("--config", help="指定待应用的新配置文件路径")
     p_sys.add_argument("--firstboot", action="store_true", help="首次开机初始化模式（跳过阻塞测速）")
 
-    sub.add_parser("apply-user", help="应用当前用户的 systemd 服务与环境变量")
+    p_usr = sub.add_parser("apply-user", help="校验并应用当前用户级配置、systemd 服务与环境变量（免密）")
+    p_usr.add_argument("--config", help="指定待应用的用户级配置文件路径（仅允许用户级键）")
+    p_usr.add_argument("--reset", action="store_true", help="清除用户级覆盖配置并恢复与系统配置一致")
     sub.add_parser("reset-defaults", help="恢复出厂默认配置（需 root）")
 
     p_efi_ord = sub.add_parser("set-efi-order", help="修改 UEFI 固件永久启动顺序 BootOrder（需 root）")
@@ -954,8 +1056,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt = sub.add_parser("optimize-flathub", help="立即执行 Flathub 节点测速与配置同步")
     p_opt.add_argument("args", nargs=argparse.REMAINDER)
 
-    p_sun = sub.add_parser("sunshine", help="管理 Sunshine 串流服务与隐私屏")
-    p_sun.add_argument("args", nargs=argparse.REMAINDER)
+    p_vdisp = sub.add_parser("virtual-display", help="控制原生虚拟显示器 (扩展屏/独显屏/关闭/状态)")
+    p_vdisp.add_argument("args", nargs=argparse.REMAINDER)
 
     sub.add_parser("dotfiles-sync", help="从远端拉取并应用 chezmoi Dotfiles")
     sub.add_parser("dotfiles-backup", help="导出 dconf 并交互式提交推送 dotfiles")
@@ -989,7 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
 
     exec_map = {
         "optimize-flathub": "/usr/bin/optimize-flathub",
-        "sunshine": "/usr/libexec/my-bluefin/sunshine-gui-launcher",
+        "virtual-display": "/usr/libexec/my-bluefin/virtual-display",
         "snapshot": "/usr/libexec/my-bluefin/system-snapshot",
         "reset-system": "/usr/libexec/my-bluefin/system-factory-reset",
     }

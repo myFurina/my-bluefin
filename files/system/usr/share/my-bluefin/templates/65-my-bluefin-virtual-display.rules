@@ -1,0 +1,2 @@
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card*-DP-*|card*-HDMI-A-*", RUN+="/usr/bin/chgrp -f wheel /sys/class/drm/%k/status", RUN+="/usr/bin/chmod -f 664 /sys/class/drm/%k/status"
+
