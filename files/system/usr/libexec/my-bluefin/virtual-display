@@ -314,6 +314,9 @@ lock_desktop_session() {
     if command -v loginctl >/dev/null 2>&1; then
         [ -n "$sid" ] && loginctl lock-session "$sid" 2>/dev/null || loginctl lock-session 2>/dev/null || true
     fi
+    if [ -n "${NIRI_SOCKET:-}" ] && command -v dms >/dev/null 2>&1; then
+        dms ipc call lock lock >/dev/null 2>&1 && return 0
+    fi
     sleep 0.3
     if [ -n "${NIRI_SOCKET:-}" ] && ! pgrep -u "$UID" -x 'hyprlock|swaylock|gtklock' >/dev/null 2>&1; then
         if command -v hyprlock >/dev/null 2>&1; then
