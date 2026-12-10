@@ -1,5 +1,0 @@
-name: dae
-shortdesc: 动态解析并安装最新版 GitHub daeuniverse/dae RPM 透明代理包。
-example: |
-  - type: dae
-    source: local
