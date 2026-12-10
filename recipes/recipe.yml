@@ -71,7 +71,7 @@ modules:
   - type: clash-verge
     source: local
 
-  - type: opencode
+  - type: dae
     source: local
 
   - type: rime-ice

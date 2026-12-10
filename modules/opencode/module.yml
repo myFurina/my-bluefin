@@ -1,5 +1,0 @@
-name: opencode
-shortdesc: 解析、校验并直接安装最新版 OpenCode V2 二进制至系统全局路径 (/usr/bin/opencode)。
-example: |
-  - type: opencode
-    source: local
