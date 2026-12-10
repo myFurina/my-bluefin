@@ -54,7 +54,7 @@ modules:
         # --- Niri 滚动平铺 Wayland 桌面会话 + 官方推荐 DMS 外壳 (GDM 可选切换) ---
         - niri                                  # Niri 滚动平铺 Wayland 合成器（自带 xwayland-satellite 与 GDM 会话入口）
         - dms                                   # Dux Modular Shell 一体化桌面外壳（顶栏/控制中心/通知/锁屏/壁纸/Polkit）
-        - dae                                   # dae 内核 eBPF 透明代理（默认不自启，配置 /etc/dae/config.dae 后手动启用）
+        - honk                                  # honk 内核 eBPF 透明代理（Rust 版，默认不自启，配置 /etc/honk/config.dae 后手动启用）
 
   # 2. 注入系统级静态配置文件与动态配置模板（从 files/system/ 直接映射至镜像根目录 /）
   # 包含：config.env 默认配置与模板、Polkit 策略、GUI 控制台入口、镜像源与首登初始化单元
