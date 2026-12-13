@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Antigravity
+GenericName=AI-First IDE
+Comment=Antigravity - Advanced Agentic Development Platform
+Exec=/usr/bin/antigravity %U
+Icon=antigravity
+Terminal=false
+Categories=Development;IDE;
+StartupNotify=true
+StartupWMClass=antigravity
+MimeType=text/plain;inode/directory;

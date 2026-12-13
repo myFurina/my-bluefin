@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
 name: my-bluefin
-description: 纯净官方 Bluefin (Nvidia Open) + 国内镜像源 + 代理 (honk / clash-verge) + Fcitx5 雾凇输入法 + Tailscale 托盘 + WezTerm
+description: 纯净官方 Bluefin (Nvidia Open) + 国内镜像源 + 代理 (honk / clash-verge) + IBus 雾凇输入法 + Tailscale 托盘 + Chrome / Antigravity / WezTerm + Noto/Nerd 字体
 
 base-image: ghcr.io/ublue-os/bluefin-nvidia-open
 image-version: stable
 
 modules:
-  # 1. 仅保留必要系统包：WezTerm、honk、Fcitx5 完整输入法套件
+  # 1. 精简原生系统包：Chrome、WezTerm、honk、IBus Rime 输入法、多语言字体
   - type: dnf
     repos:
       files:
@@ -15,16 +15,11 @@ modules:
         - wezfurlong/wezterm-nightly   # WezTerm 每日构建源
     install:
       packages:
+        - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome
         - wezterm                      # WezTerm 终端
         - honk                         # honk 内核 eBPF 透明代理（默认不自启，配置 /etc/honk/config.dae 后手动启用）
-        - fcitx5
-        - fcitx5-chinese-addons        # 中文拼音、双拼、云拼音支持
-        - fcitx5-rime                  # Rime 输入法引擎
+        - ibus-rime                    # 原生 GNOME IBus Rime 输入法
         - librime-lua                  # Rime Lua 插件（雾凇拼音 rq/sj 动态日期时间脚本）
-        - fcitx5-gtk                   # GTK 模块支持
-        - fcitx5-qt                    # Qt5 模块支持
-        - fcitx5-qt6                   # Qt6 模块支持
-        - fcitx5-configtool            # 图形化配置面板
         # 多语言、CJK、数学/符号与 Emoji 字体（对齐 my-nibuild）
         - google-noto-sans-fonts
         - google-noto-serif-fonts
@@ -35,37 +30,30 @@ modules:
         - google-noto-sans-symbols-2-fonts
         - google-noto-color-emoji-fonts
 
-  # 终端图标与连字 Nerd Font
+  # 2. 终端图标与连字 Nerd Font
   - type: fonts
     fonts:
       nerd-fonts:
         - JetBrainsMono
 
-  # 2. 注入精简后的系统级静态文件（国内 Brew/Flathub 源、Fcitx5、Tailscale 托盘）
+  # 3. 注入精简后的系统级静态文件（国内 Brew/Flathub 源、Tailscale 托盘、字体配置、Antigravity 图标）
   - type: files
     files:
       - source: system
         destination: /
 
-  # 3. 保留 GNOME 顶栏 Fcitx5 托盘/候选框扩展
-  - type: smart-gnome-extensions
-    source: local
-    install:
-      - kimpanel@kde.org
-
-  # 4. 代理兜底（Clash Verge Rev）与雾凇拼音方案
+  # 4. 代理兜底（Clash Verge Rev）、雾凇拼音方案（部署至 ibus-rime 默认数据目录）与 Antigravity
   - type: clash-verge
     source: local
 
   - type: rime-ice
     source: local
+    target_dir: /usr/share/rime-data
 
-  # 5. 权限校准与 IBus / 第三方 Tap 清理
-  - type: script
-    scripts:
-      - finalize-system.sh
+  - type: antigravity
+    source: local
 
-  # 6. 原生声明式 Systemd 服务管理
+  # 5. 原生声明式 Systemd 服务管理
   - type: systemd
     system:
       enabled:
@@ -73,10 +61,7 @@ modules:
         - flatpak-ustc-mirror.timer
     user:
       enabled:
-        - fcitx5.service
         - tailscale-systray.service
-      masked:
-        - org.freedesktop.IBus.session.GNOME.service
 
-  # 7. 容器镜像加密数字签名（必选）
+  # 6. 容器镜像加密数字签名（必选）
   - type: signing
