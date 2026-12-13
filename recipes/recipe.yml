@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
 name: my-bluefin
-description: 纯净官方 Bluefin (Nvidia Open) + 国内镜像源 + 代理 (honk / clash-verge) + IBus 雾凇输入法 + Tailscale 托盘 + Chrome / Antigravity / WezTerm + Noto/Nerd 字体
+description: 纯净官方 Bluefin (Nvidia Open) + 国内镜像源 + 代理 (honk / clash-verge) + IBus 雾凇输入法 + Tailscale 托盘 + Antigravity / WezTerm + Noto/Nerd 字体
 
 base-image: ghcr.io/ublue-os/bluefin-nvidia-open
 image-version: stable
 
 modules:
-  # 1. 精简原生系统包：Chrome、WezTerm、honk、IBus Rime 输入法、多语言字体
+  # 1. 精简原生系统包：WezTerm、honk、IBus Rime 输入法、多语言字体
   - type: dnf
     repos:
       files:
@@ -15,7 +15,6 @@ modules:
         - wezfurlong/wezterm-nightly   # WezTerm 每日构建源
     install:
       packages:
-        - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome
         - wezterm                      # WezTerm 终端
         - honk                         # honk 内核 eBPF 透明代理（默认不自启，配置 /etc/honk/config.dae 后手动启用）
         - ibus-rime                    # 原生 GNOME IBus Rime 输入法
