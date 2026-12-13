@@ -1,171 +1,82 @@
 # yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
 name: my-bluefin
-description: 个人的全自动 Bluefin 纯净系统（Nvidia + 原生 Chrome/Antigravity/WezTerm/Clash/OpenCode + 单雾凇常驻 + 纯国内源初始化）
+description: 纯净官方 Bluefin (Nvidia Open) + 国内镜像源 + 代理 (honk / clash-verge) + Fcitx5 雾凇输入法 + Tailscale 托盘 + WezTerm
 
 base-image: ghcr.io/ublue-os/bluefin-nvidia-open
 image-version: stable
 
 modules:
-  # 1. 原生系统级软件包安装与清理（DNF）
+  # 1. 仅保留必要系统包：WezTerm、honk、Fcitx5 完整输入法套件
   - type: dnf
     repos:
       files:
-        - https://daeuniverse.pages.dev/daeuniverse.repo # Dae Universe 官方 RPM 软件源
+        - https://daeuniverse.pages.dev/daeuniverse.repo # Dae Universe 官方 RPM 源
       copr:
         - wezfurlong/wezterm-nightly   # WezTerm 每日构建源
-        - lizardbyte/beta              # LizardByte Sunshine 官方原生 RPM 源
-        - zeno/scrcpy                  # scrcpy 官方在 Fedora 推荐的 COPR 源
-        - duxlabs/dux-repo             # DMS 运行时依赖源
-        - duxlabs/dms                  # Dux Modular Shell (DMS) 官方源
     install:
       packages:
-        - https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm # 原生 Google Chrome（供 Antigravity 浏览器技能直接调用）
-        - wezterm                      # WezTerm Nightly
-        - sunshine                     # 原生 Sunshine 游戏串流服务端 (支持 KMS 硬件零拷贝)
-        - scrcpy                       # 原生安卓低延迟投屏与控制 (支持硬件加速与音频转发)
-        - android-tools                # 提供 adb 与 fastboot 核心命令行
+        - wezterm                      # WezTerm 终端
+        - honk                         # honk 内核 eBPF 透明代理（默认不自启，配置 /etc/honk/config.dae 后手动启用）
         - fcitx5
         - fcitx5-chinese-addons        # 中文拼音、双拼、云拼音支持
         - fcitx5-rime                  # Rime 输入法引擎
-        - librime-lua                  # Rime Lua 插件（激活雾凇拼音 rq/sj 动态日期时间脚本）
+        - librime-lua                  # Rime Lua 插件（雾凇拼音 rq/sj 动态日期时间脚本）
         - fcitx5-gtk                   # GTK 模块支持
         - fcitx5-qt                    # Qt5 模块支持
         - fcitx5-qt6                   # Qt6 模块支持
         - fcitx5-configtool            # 图形化配置面板
-        - virt-manager                          # 原生虚拟机图形管理器（无沙盒限制）
-        - virt-install                          # 补齐命令行快速创建虚拟机的核心工具
-        - virt-viewer                           # 原生 SPICE/VNC 轻量控制台查看器
-        - qemu-kvm                              # QEMU/KVM 硬件虚拟化核心模拟器
-        - libvirt-daemon-kvm                    # 原生 KVM 虚拟化核心守护进程
-        - libvirt-daemon-config-network         # 提供开箱即用的 default NAT 虚拟网络 (virbr0)
-        - libvirt-client                        # virsh 等客户端管理工具
-        - virtiofsd                             # 原生 Virtio-FS 共享内存守护进程（内存级极速共享）
-        - edk2-ovmf                             # 原生 UEFI OVMF 固件
-        # --- C/C++ (GCC 路线) 与 Rust + Iced 开发底座 ---
-        - gdb                                   # GNU 调试器（支持 C/C++ 及 Rust 断点调试）
-        - cmake                                 # C/C++ 跨平台构建工具
-        - rustup                                # Rust 工具链管理引导器 (rustup-init)
-        - wayland-devel                         # Wayland 客户端编译头文件（Iced / winit）
-        - libxkbcommon-devel                    # XKB 键盘布局与输入法处理头文件（Iced / winit）
-        - fontconfig-devel                      # 系统字体发现编译头文件
-        - freetype-devel                        # 字体渲染编译头文件
-        # --- Android APK 本地构建底座 (Fedora 默认 LTS OpenJDK) ---
-        - java-devel                            # Fedora 虚拟包名（自动解析为当前默认 LTS OpenJDK 开发套件）
-        # --- Niri 滚动平铺 Wayland 桌面会话 + 官方推荐 DMS 外壳 (GDM 可选切换) ---
-        - niri                                  # Niri 滚动平铺 Wayland 合成器（自带 xwayland-satellite 与 GDM 会话入口）
-        - dms                                   # Dux Modular Shell 一体化桌面外壳（顶栏/控制中心/通知/锁屏/壁纸/Polkit）
-        - honk                                  # honk 内核 eBPF 透明代理（Rust 版，默认不自启，配置 /etc/honk/config.dae 后手动启用）
+        # 多语言、CJK、数学/符号与 Emoji 字体（对齐 my-nibuild）
+        - google-noto-sans-fonts
+        - google-noto-serif-fonts
+        - google-noto-sans-cjk-fonts
+        - google-noto-serif-cjk-fonts
+        - google-noto-sans-math-fonts
+        - google-noto-sans-symbols-fonts
+        - google-noto-sans-symbols-2-fonts
+        - google-noto-color-emoji-fonts
 
-  # 2. 注入系统级静态配置文件与动态配置模板（从 files/system/ 直接映射至镜像根目录 /）
-  # 包含：config.env 默认配置与模板、Polkit 策略、GUI 控制台入口、镜像源与首登初始化单元
+  # 终端图标与连字 Nerd Font
+  - type: fonts
+    fonts:
+      nerd-fonts:
+        - JetBrainsMono
+
+  # 2. 注入精简后的系统级静态文件（国内 Brew/Flathub 源、Fcitx5、Tailscale 托盘）
   - type: files
     files:
       - source: system
         destination: /
 
-  # 3. 声明式智能 GNOME 扩展模块（自动继承上游官方扩展 + 专属扩展安装与激活）
+  # 3. 保留 GNOME 顶栏 Fcitx5 托盘/候选框扩展
   - type: smart-gnome-extensions
     source: local
     install:
       - kimpanel@kde.org
-      - app-grid-tuner@m-lab
 
-  # 4. 上游独立应用声明式原子模块
+  # 4. 代理兜底（Clash Verge Rev）与雾凇拼音方案
   - type: clash-verge
     source: local
 
   - type: rime-ice
     source: local
 
-  - type: antigravity
-    source: local
-
-  - type: android-cli
-    source: local
-
-  # 5. 系统底层规范化与收尾脚本
+  # 5. 权限校准与 IBus / 第三方 Tap 清理
   - type: script
     scripts:
       - finalize-system.sh
 
-  # 6. 原生声明式 Systemd 服务管理（动态特征开关由 my-bluefin-firstboot 与 my-bluefin-ctl 在运行时按 config.env 托管）
+  # 6. 原生声明式 Systemd 服务管理
   - type: systemd
     system:
       enabled:
-        - my-bluefin-firstboot.service
         - flatpak-ustc-mirror.service
         - flatpak-ustc-mirror.timer
-      disabled:
-        - brew-update.timer
-        - brew-upgrade.timer
     user:
       enabled:
         - fcitx5.service
         - tailscale-systray.service
-        - podman.socket
       masked:
         - org.freedesktop.IBus.session.GNOME.service
 
-  # 7. 系统级 Flatpak 软件套件（Fastly 官方源保证元数据完整 + 中科大 contenturl 镜像加速大包）
-  - type: default-flatpaks
-    configurations:
-      - scope: system
-        notify: true
-        repo:
-          name: flathub
-          url: https://dl.flathub.org/repo/flathub.flatpakrepo
-        install:
-          # --- 核心网络与办公套件 ---
-          - org.mozilla.firefox                     # 火狐浏览器（含全套非自由多媒体解码器）
-          - org.mozilla.thunderbird_esr             # Thunderbird ESR 官方长期支持版邮件客户端
-          - org.onlyoffice.desktopeditors           # ONLYOFFICE 现代办公套件
-          - org.localsend.localsend_app             # LocalSend 局域网跨设备极速快传
-          - com.github.marktext.marktext            # MarkText 现代 Markdown 所见即所得编辑器
-          - io.podman_desktop.PodmanDesktop         # Podman 容器桌面管理工具
-
-          # --- 系统日常实用工具 ---
-          - org.gnome.Calendar                      # GNOME 日历
-          - org.gnome.clocks                        # GNOME 时钟（闹钟、世界时钟、秒表）
-          - org.gnome.Weather                       # GNOME 天气
-          - org.gnome.Calculator                    # GNOME 桌面计算器
-          - org.gnome.TextEditor                    # GNOME 轻量文本编辑器
-          - org.gnome.FileRoller                    # 归档管理器（图形化解压 zip/7z/tar/rar）
-          - org.gnome.baobab                        # 磁盘空间分析器 (Baobab)
-          - org.gnome.font-viewer                   # 字体查看器
-          - org.gnome.Logs                          # 系统运行与崩溃日志查看器
-          - org.gnome.Characters                    # 特殊字符与符号查看器
-          - org.gnome.Snapshot                      # 相机与快照
-          - org.gnome.SimpleScan                    # 扫描易（文档与图像扫描）
-          - org.gnome.Connections                   # 远程桌面连接器 (RDP/VNC)
-          - org.gnome.Contacts                      # 联系人管理
-          - org.gnome.Maps                          # 地图
-          - org.gnome.DejaDup                       # Déjà Dup 备份工具
-          - org.gnome.Firmware                      # 固件更新与检测 (fwupd)
-          - org.gnome.NautilusPreviewer             # Sushi 空格快速文件预览插件
-
-          # --- 多媒体查看与播放 ---
-          - org.gnome.Loupe                         # 现代图片查看器 Loupe
-          - org.gnome.Papers                        # 现代 PDF 文档阅读器 Papers
-          - io.github.celluloid_player.Celluloid    # Celluloid (MPV 内核) 全能硬件加速播放器
-          - org.gnome.Decibels                      # GNOME 极简音频播放器
-          - cn.xfangfang.wiliwili                   # wiliwili (第三方 Bilibili 桌面/大屏客户端)
-          - io.github.Predidit.Kazumi               # Kazumi (基于自定义规则的番剧采集与弹幕播放器)
-
-          # --- Bluefin 社区精选增强工具 ---
-          - com.mattjakeman.ExtensionManager        # GNOME 扩展管理器（在线搜索与开关扩展）
-          - io.missioncenter.MissionCenter          # 任务中心 (Mission Center) 系统与 GPU 监控
-          - com.github.tchx84.Flatseal              # Flatseal 容器沙盒权限管理器
-          - io.github.flattool.Warehouse            # Warehouse Flatpak 包与运行时管理器
-          - io.gitlab.adhami3310.Impression         # Impression 启动盘制作镜像写入工具
-          - be.alexandervanhee.gradia               # Gradia 截图批注与编辑工具
-          - com.github.PintaProject.Pinta           # Pinta 绘图与简易修图软件
-          - it.mijorus.smile                        # Smile Emoji 表情快捷选择面板
-          - page.tesk.Refine                        # Refine 字体渲染与排版微调
-          - io.github.flattool.Ignition             # Ignition 自启动与配置管理
-          - com.ranfdev.DistroShelf                 # DistroShelf 容器分发与隔离管理
-          # io.github.kolunmi.Bazaar 由系统 flatpak-preinstall 优先托管安装
-          - org.gtk.Gtk3theme.adw-gtk3              # GTK3 Adwaita 现代主题兼容支持
-          - org.gtk.Gtk3theme.adw-gtk3-dark         # GTK3 Adwaita 深色主题兼容支持
-
-  # 8. 容器镜像加密数字签名（必选）
+  # 7. 容器镜像加密数字签名（必选）
   - type: signing
