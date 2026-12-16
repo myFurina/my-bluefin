@@ -52,7 +52,12 @@ modules:
   - type: antigravity
     source: local
 
-  # 5. 原生声明式 Systemd 服务管理
+  # 5. 官方内置 GNOME 扩展模块（固定应用网格行列数与图标大小，已正式支持 GNOME 51）
+  - type: gnome-extensions
+    install:
+      - app-grid-tuner@m-lab
+
+  # 6. 原生声明式 Systemd 服务管理
   - type: systemd
     system:
       enabled:
@@ -62,5 +67,5 @@ modules:
       enabled:
         - tailscale-systray.service
 
-  # 6. 容器镜像加密数字签名（必选）
+  # 7. 容器镜像加密数字签名（必选）
   - type: signing
