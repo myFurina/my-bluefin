@@ -55,7 +55,7 @@ modules:
   # 5. 官方内置 GNOME 扩展模块（固定应用网格行列数与图标大小，已正式支持 GNOME 51）
   - type: gnome-extensions
     install:
-      - app-grid-tuner@m-lab
+      - 8745  #app-grid-tuner@m-lab
 
   # 6. 原生声明式 Systemd 服务管理
   - type: systemd
