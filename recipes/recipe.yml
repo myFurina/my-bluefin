@@ -49,8 +49,6 @@ modules:
     source: local
     target_dir: /usr/share/rime-data
 
-  - type: antigravity
-    source: local
 
   # 5. 官方内置 GNOME 扩展模块（固定应用网格行列数与图标大小，已正式支持 GNOME 51）
   - type: gnome-extensions
