@@ -4,9 +4,8 @@ Documentation=https://github.com/myFurina/my-bluefin
 After=network-online.target
 
 [Timer]
-OnBootSec=5min
 OnUnitActiveSec=1d
-Persistent=true
+RandomizedDelaySec=15min
 
 [Install]
 WantedBy=timers.target

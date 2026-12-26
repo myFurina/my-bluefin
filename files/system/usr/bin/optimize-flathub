@@ -30,6 +30,7 @@ HOSTS_FILE = "/etc/hosts"
 HOSTS_BACKUP = "/etc/hosts.optimize-network.bak"
 LOCK_FILE = "/run/optimize-flathub.lock"
 FLATPAK = "/usr/bin/flatpak"
+OSTREE = "/usr/bin/ostree"
 RESTORECON = "/usr/sbin/restorecon"
 
 DOMAIN = "dl.flathub.org"
@@ -76,12 +77,18 @@ def fetch_doh_ips(timeout=2.5):
 
 def probe_once(ip):
     """返回 (成功?, 毫秒, 收到字节)"""
-    start = time.time()
     ctx = ssl.create_default_context()
     try:
         sock = socket.create_connection((ip, 443), timeout=3.0)
+    except Exception:
+        return False, None, 0
+    try:
         ssock = ctx.wrap_socket(sock, server_hostname=DOMAIN)
     except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
         return False, None, 0
     try:
         req = (
@@ -93,6 +100,8 @@ def probe_once(ip):
         data_start = time.time()
         ssock.sendall(req.encode("ascii"))
         received = 0
+        head_buf = bytearray()
+        status_ok = None
         while received < CAP:
             if time.time() - data_start > DEADLINE:
                 break
@@ -102,7 +111,18 @@ def probe_once(ip):
                 break
             if not chunk:
                 break
+            if status_ok is None:
+                head_buf.extend(chunk[: max(0, 64 - len(head_buf))])
+                if b"\r\n" in head_buf or len(head_buf) >= 64:
+                    status_line = bytes(head_buf).split(b"\r\n", 1)[0]
+                    if not re.match(rb"^HTTP/1\.[01]\s+20[06]\b", status_line):
+                        return False, None, received
+                    status_ok = True
             received += len(chunk)
+        if status_ok is None:
+            status_line = bytes(head_buf).split(b"\r\n", 1)[0]
+            if not re.match(rb"^HTTP/1\.[01]\s+20[06]\b", status_line):
+                return False, None, received
         elapsed_ms = int((time.time() - data_start) * 1000)
         return received >= CAP * 0.85, elapsed_ms, received
     except Exception:
@@ -238,7 +258,7 @@ def configure_flatpak(dry_run, mirror_url):
 
     # 2. 配置 OSTree 原生 contenturl 镜像加速
     ostree_res = subprocess.run(
-        ["ostree", "config", "--repo=/var/lib/flatpak/repo", "set",
+        [OSTREE, "config", "--repo=/var/lib/flatpak/repo", "set",
          'remote "flathub".contenturl', mirror_url],
         capture_output=True, text=True
     )
