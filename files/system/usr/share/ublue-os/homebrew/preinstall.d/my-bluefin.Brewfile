@@ -1,2 +1,0 @@
-brew "age"
-brew "opencode"
